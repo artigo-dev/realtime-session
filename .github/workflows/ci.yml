@@ -32,20 +32,18 @@ jobs:
                     --health-interval 5s
                     --health-timeout 3s
                     --health-retries 10
-            # a server of the tests' own, whose memory limit and libraries
-            # they change
-            redis-admin:
-                image: "redis:${{ matrix.redis }}"
-                ports:
-                    - 6399:6379
-                options: >-
-                    --health-cmd "redis-cli ping"
-                    --health-interval 5s
-                    --health-timeout 3s
-                    --health-retries 10
 
         steps:
             - uses: actions/checkout@v5
+
+            # a server of the tests' own, whose memory limit and libraries
+            # they change. Started here and not as a service: a service's
+            # health check connects every few seconds, and a test counts the
+            # connections this server receives
+            - name: Start the tests' own server
+              run: |
+                  docker run -d --name redis-admin -p 6399:6379 "redis:${{ matrix.redis }}"
+                  until docker exec redis-admin redis-cli ping; do sleep 1; done
 
             - uses: shivammathur/setup-php@v2
               with:
