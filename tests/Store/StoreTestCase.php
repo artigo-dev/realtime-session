@@ -212,12 +212,13 @@ abstract class StoreTestCase extends TestCase
     }
 
     /**
-     * Keeps the server of REDIS_DSN busy with a script for $ms from now, and
-     * returns at once: a command sent meanwhile is run after the script, and
+     * Keeps the server of REDIS_DSN busy with a script for $ms, and returns
+     * while the script runs: a command sent meanwhile is run after it, and
      * its answer comes that late. The script's own answer is never read.
      */
     protected function keepBusy(int $ms): void
     {
+        $loops = (int) ($ms / 1000 * $this->loopsPerSecond());
         $parts = parse_url(Connection::dsn());
         self::assertIsArray($parts);
         $socket = stream_socket_client(\sprintf('tcp://%s:%d', $parts['host'] ?? '127.0.0.1', $parts['port'] ?? 6379), $code, $message, 2.0);
@@ -229,7 +230,7 @@ abstract class StoreTestCase extends TestCase
         }
 
         // a script reads one time from TIME throughout, so it counts instead
-        $commands[] = ['EVAL', self::BUSY_SCRIPT, '0', (string) (int) ($ms / 1000 * $this->loopsPerSecond())];
+        $commands[] = ['EVAL', self::BUSY_SCRIPT, '0', (string) $loops];
         $resp = '';
 
         foreach ($commands as $command) {
@@ -248,20 +249,20 @@ abstract class StoreTestCase extends TestCase
 
     /**
      * How many loops of BUSY_SCRIPT the server runs in a second, measured
-     * once.
+     * by short runs at each call: the speed changes with the load on the
+     * machine, and a busy time from a speed measured earlier may be far off.
      */
     private function loopsPerSecond(): float
     {
-        static $loops = null;
+        $count = 2_000_000;
+        $fastest = \INF;
 
-        if (\is_float($loops)) {
-            return $loops;
+        // the faster of two: a run the machine held up reads as too slow
+        for ($run = 0; $run < 2; ++$run) {
+            $fastest = min($fastest, self::timed(fn () => $this->redis->eval(self::BUSY_SCRIPT, [(string) $count])));
         }
 
-        $count = 5_000_000;
-        $elapsed = self::timed(fn () => $this->redis->eval(self::BUSY_SCRIPT, [(string) $count]));
-
-        return $loops = $count / max($elapsed, 0.001);
+        return $count / max($fastest, 0.001);
     }
 
     /**

@@ -266,6 +266,18 @@ $session->set('price', new Money(1999, 'EUR'));
 
 Redis holds `{"__class": "App\\Money", "amount": 1999, "currency": "EUR"}`, and `get('price')` answers a `Money`. Dates and enum cases are stored and rebuilt without any help; a class the application does not own gets a converter; a `stdClass`, an `ArrayObject` and a `JsonSerializable` object are stored as their data. Any other object is refused when it is set, with the path where it sits. All of it: [docs/values.md](docs/values.md).
 
+A stored object is changed as a whole, or one field at a time by path:
+
+```php
+$session->update('price', static fn (Money $price): Money => new Money($price->amount + 1, $price->currency));
+$session->update(['price', 'amount'], static fn (int $amount): int => $amount + 500);
+$session->increment(['price', 'amount'], 100);
+
+$session->get('price');                           // new Money(2600, 'EUR')
+```
+
+As a whole, the change runs under the value's lock and through the class: the closure gets a `Money`, and the one it returns is stored. A path changes its one field in place without loading the object, so two requests can change different fields of it at once. A write by path goes around the class, though: keep the type the class expects, or `fromSession()` refuses the data and the value reads back as its map, `__class` included ([Reading back](docs/values.md#reading-back)).
+
 ## How it works
 
 A session is one JSON document. Every key of a session carries the id as its hash tag, so on a Redis Cluster a session lives in one slot:

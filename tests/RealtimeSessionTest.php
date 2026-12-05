@@ -15,6 +15,7 @@ use Artigo\Session\RealtimeSession;
 use Artigo\Session\Store\LockException;
 use Artigo\Session\Store\PathConflictException;
 use Artigo\Session\Store\RedisJsonSessionStore;
+use Artigo\Session\Tests\App\Money;
 use Artigo\Session\Tests\Store\SpyRedis;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -28,6 +29,11 @@ final class RealtimeSessionTest extends SessionTestCase
      * A value four levels below an attribute.
      */
     private const DEEP = ['a', 'b', 'c', 'd'];
+
+    /**
+     * What the README's code about objects takes for granted.
+     */
+    private const USE_MONEY = 'use '.Money::class.';';
 
     /**
      * @param \Closure(RealtimeSession): mixed $operation
@@ -125,6 +131,135 @@ final class RealtimeSessionTest extends SessionTestCase
         foreach ($commented as $index => $line) {
             self::assertSame(eval('return '.$line['comment'].';'), $answers[$index], $line['statement']);
         }
+    }
+
+    /**
+     * The README's example of changing a stored object, run as it is
+     * written after the statement that stores the object: each answer, the
+     * one its comment shows, and the JSON it leaves. The README's class is
+     * the fixture, letter for letter.
+     */
+    public function testTheReadmeExampleOfChangingAStoredObject(): void
+    {
+        $blocks = self::readmeBlocks('### Objects');
+        $class = strstr(str_replace("\r\n", "\n", (string) file_get_contents(__DIR__.'/App/Money.php')), 'final class Money');
+        self::assertIsString($class);
+        $stores = "\$session->set('price', new Money(1999, 'EUR'));";
+        self::assertSame("use Artigo\\Session\\StorableInterface;\n\n".$class."\n".$stores."\n", $blocks[0] ?? null, 'the class and the write the README shows');
+        $example = self::readmeExample('### Objects', 1);
+        $session = $this->session();
+
+        $answers = self::runAsWritten($session, [$stores, ...array_map(static fn (array $line): string => $line['statement'], $example)], self::USE_MONEY);
+
+        self::assertCount(5, $answers);
+        self::assertNull($answers[0]);
+        self::assertEquals(new Money(2000, 'EUR'), $answers[1], 'the closure got the object and made the one stored');
+        self::assertSame([2500, 2600], [$answers[2], $answers[3]]);
+        self::assertEquals(new Money(2600, 'EUR'), $answers[4]);
+        $raw = $this->redis->rawCommand('JSON.GET', $this->documentKey($session->getId()), '$._sf2_attributes');
+        self::assertSame('[{"price":{"__class":"Artigo\\\\Session\\\\Tests\\\\App\\\\Money","amount":2600,"currency":"EUR"}}]', $raw);
+        self::assertSame([], $this->locks($session->getId()));
+
+        $commented = array_filter($example, static fn (array $line): bool => null !== $line['comment']);
+        self::assertSame([3], array_keys($commented), 'the statement whose answer the README shows');
+        self::assertEquals(eval(self::USE_MONEY.'return '.$example[3]['comment'].';'), $answers[4]);
+    }
+
+    /**
+     * update() of a stored object as a whole: the closure gets the object,
+     * the one it returns is stored through its class, and meanwhile another
+     * request's update() of the object, or of a field of it, waits.
+     */
+    public function testAnUpdateOfAStoredObjectGetsTheObjectAndHoldsUpItsFields(): void
+    {
+        $id = $this->liveId(['price' => new Money(1999, 'EUR')]);
+        // waits 200 ms at most
+        $other = $this->session($id, $this->store(lockTtlMs: 100));
+        $seen = null;
+        $meanwhile = [];
+
+        $changed = $this->session($id)->update('price', static function (mixed $price) use ($other, &$seen, &$meanwhile): Money {
+            $seen = $price;
+            $writes = [
+                'object' => static fn (): mixed => $other->update('price', static fn (): Money => new Money(1, 'USD')),
+                'field' => static fn (): mixed => $other->update(['price', 'amount'], static fn (): int => 1),
+            ];
+
+            foreach ($writes as $what => $write) {
+                try {
+                    $write();
+                    $meanwhile[$what] = 'written';
+                } catch (LockException) {
+                    $meanwhile[$what] = 'waited';
+                }
+            }
+
+            return new Money(2000, 'EUR');
+        });
+
+        self::assertEquals(new Money(1999, 'EUR'), $seen);
+        self::assertEquals(new Money(2000, 'EUR'), $changed);
+        self::assertSame(['object' => 'waited', 'field' => 'waited'], $meanwhile);
+        self::assertSame(['__class' => Money::class, 'amount' => 2000, 'currency' => 'EUR'], $this->storedAttributes($id)['price'] ?? null);
+        self::assertSame([], $this->locks($id));
+        self::assertSame(2001, $other->update(['price', 'amount'], static fn (mixed $amount): mixed => \is_int($amount) ? $amount + 1 : 'no number'), 'the field is free again');
+    }
+
+    /**
+     * Where a stored object sits: an attribute of its own, or four levels
+     * down in maps.
+     *
+     * @return iterable<string, array{non-empty-list<string>}>
+     */
+    public static function storedObjects(): iterable
+    {
+        yield 'an attribute' => [['price']];
+        yield 'four levels down' => [['order', 'lines', 'sku-1', 'price']];
+    }
+
+    /**
+     * update() and increment() by path into a stored object change the one
+     * field in the stored map and leave its class name alone; the object
+     * reads back rebuilt, with the new field.
+     *
+     * @param non-empty-list<string> $at
+     */
+    #[DataProvider('storedObjects')]
+    public function testAWriteByPathChangesOneFieldOfAStoredObject(array $at): void
+    {
+        $id = $this->liveId(self::nested($at, new Money(1999, 'EUR')));
+        $session = $this->session($id);
+
+        self::assertSame(2499, $session->update([...$at, 'amount'], static fn (mixed $amount): mixed => \is_int($amount) ? $amount + 500 : 'no number'));
+        self::assertSame(2599, $session->increment([...$at, 'amount'], 100));
+
+        self::assertSame(['__class' => Money::class, 'amount' => 2599, 'currency' => 'EUR'], $this->storedAt($id, $at));
+        self::assertEquals(self::nested($at, new Money(2599, 'EUR')), [$at[0] => $session->get($at[0])]);
+        self::assertEquals(new Money(2599, 'EUR'), $session->getLocked($at));
+        $session->release($at);
+        self::assertSame([], $this->locks($id));
+    }
+
+    /**
+     * A write by path goes around the class: a value fromSession() refuses
+     * is stored, and the object reads back as its stored map, class name
+     * included, with nothing thrown, until a write by path puts back a value
+     * the class takes.
+     */
+    public function testAFieldOfAnotherTypeWrittenByPathLeavesTheObjectAMapUntilItIsRight(): void
+    {
+        $id = $this->liveId(['price' => new Money(1999, 'EUR')]);
+        $session = $this->session($id);
+        $map = ['__class' => Money::class, 'amount' => 'lots', 'currency' => 'EUR'];
+
+        self::assertSame('lots', $session->update(['price', 'amount'], static fn (): string => 'lots'));
+
+        self::assertSame($map, $this->storedAttributes($id)['price'] ?? null, 'stored');
+        self::assertSame($map, $session->get('price'));
+        self::assertSame($map, $session->getLocked('price'));
+        $session->release('price');
+        self::assertSame(2000, $session->update(['price', 'amount'], static fn (): int => 2000));
+        self::assertEquals(new Money(2000, 'EUR'), $session->get('price'));
     }
 
     /**
@@ -561,20 +696,35 @@ final class RealtimeSessionTest extends SessionTestCase
     }
 
     /**
-     * The lines of the first PHP block below the README's heading: each
-     * statement, one per line, with the comment that ends it or stands on
-     * the line after it.
+     * The PHP blocks of the README's section under the heading, up to the
+     * next heading.
+     *
+     * @return list<string>
+     */
+    private static function readmeBlocks(string $heading): array
+    {
+        $readme = str_replace("\r\n", "\n", (string) file_get_contents(\dirname(__DIR__).'/README.md'));
+        $found = preg_match('/^'.preg_quote($heading, '/').'\n(.*?)(?=^#{2,} |\z)/ms', $readme, $section);
+        self::assertSame(1, $found, 'the README has the section');
+        preg_match_all('/^```php\n(.*?)^```$/ms', $section[1], $blocks);
+
+        return $blocks[1];
+    }
+
+    /**
+     * The lines of a PHP block of the README's section, its first unless
+     * $block counts on: each statement, one per line, with the comment that
+     * ends it or stands on the line after it.
      *
      * @return list<array{statement: string, comment: string|null}>
      */
-    private static function readmeExample(string $heading): array
+    private static function readmeExample(string $heading, int $block = 0): array
     {
-        $readme = str_replace("\r\n", "\n", (string) file_get_contents(\dirname(__DIR__).'/README.md'));
-        $found = preg_match('/^'.preg_quote($heading, '/').'\n.*?^```php\n(.*?)^```$/ms', $readme, $match);
-        self::assertSame(1, $found, 'the README has the section and its code');
+        $code = self::readmeBlocks($heading)[$block] ?? null;
+        self::assertIsString($code, 'the README has the section and its code');
         $lines = [];
 
-        foreach (explode("\n", $match[1]) as $line) {
+        foreach (explode("\n", $code) as $line) {
             $line = trim($line);
 
             if ('' === $line) {
@@ -601,22 +751,58 @@ final class RealtimeSessionTest extends SessionTestCase
 
     /**
      * Runs each statement in turn with $session in scope, as the README
-     * writes them, and answers what each one answered.
+     * writes them, after the imports the README takes for granted, and
+     * answers what each one answered.
      *
      * @param list<string> $statements
      *
      * @return list<mixed>
      */
-    private static function runAsWritten(RealtimeSession $session, array $statements): array
+    private static function runAsWritten(RealtimeSession $session, array $statements, string $imports = ''): array
     {
         $answers = [];
 
         foreach ($statements as $statement) {
             // the statement as an expression, so its answer can be kept
-            $answers[] = eval('return '.substr($statement, 0, -1).';');
+            $answers[] = eval($imports.'return '.substr($statement, 0, -1).';');
         }
 
         return $answers;
+    }
+
+    /**
+     * The value inside maps, one map per key.
+     *
+     * @param non-empty-list<string> $keys
+     *
+     * @return array<string, mixed>
+     */
+    private static function nested(array $keys, mixed $value): array
+    {
+        $nested = [array_pop($keys) => $value];
+
+        foreach (array_reverse($keys) as $key) {
+            $nested = [$key => $nested];
+        }
+
+        return $nested;
+    }
+
+    /**
+     * What the attributes hold at the path as stored, null when nothing is
+     * there.
+     *
+     * @param list<string> $path
+     */
+    private function storedAt(string $id, array $path): mixed
+    {
+        $value = $this->storedAttributes($id);
+
+        foreach ($path as $key) {
+            $value = \is_array($value) ? ($value[$key] ?? null) : null;
+        }
+
+        return $value;
     }
 
     /**

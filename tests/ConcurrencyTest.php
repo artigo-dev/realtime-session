@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Artigo\Session\Tests;
 
+use Artigo\Session\Tests\App\Money;
+
 /**
  * Requests of one browser at the same time: this process and processes of
  * their own (Fixtures/request.php), each on a store of its own.
@@ -100,6 +102,32 @@ final class ConcurrencyTest extends SessionTestCase
         self::assertSame(['updated' => 100], $first->result());
         self::assertSame(['updated' => 100], $second->result());
         self::assertSame(['city' => 'Vienna', 'visits' => 200], $this->address($id));
+    }
+
+    /**
+     * Two requests at once, each changing its own field of one stored
+     * object by path again and again, the amount with increment() and the
+     * currency with update(): every change of both is kept, and the object
+     * reads back rebuilt.
+     */
+    public function testChangingDifferentFieldsOfAStoredObjectLosesNothing(): void
+    {
+        $id = $this->liveId(['price' => new Money(1999, 'EUR')]);
+        $amount = $this->request('price', $id, 'amount', '100');
+        $currency = $this->request('price', $id, 'currency', '100');
+        $this->go($id);
+
+        self::assertSame(['changed' => 100], $amount->result());
+        self::assertSame(['changed' => 100], $currency->result());
+
+        $expected = 'EUR';
+
+        for ($i = 0; $i < 100; ++$i) {
+            $expected = str_increment($expected);
+        }
+
+        self::assertSame(['__class' => Money::class, 'amount' => 2099, 'currency' => $expected], $this->storedAttributes($id)['price'] ?? null);
+        self::assertEquals(new Money(2099, $expected), $this->session($id)->get('price'));
     }
 
     public function testGetLockedHoldsUpUpdateUntilRelease(): void

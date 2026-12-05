@@ -56,6 +56,8 @@ Redis holds:
 
 `toSession()` returns data: scalars, lists and maps, which may hold further storable objects, dates and enum cases. `fromSession()` gets that data back, the objects inside already rebuilt. Each field stays addressable by path, as any map of the session: `$session->increment(['price', 'amount'])` changes the one field in place, and the store's `get($id, ['_sf2_attributes', 'price', 'amount'])` reads it alone, `1999`.
 
+`$session->update('price', …)` changes the object as a whole, under the value's lock: the closure gets the `Money`, and the one it returns is stored through `toSession()`. A write by path changes its field without the class, and nothing checks the value there: an amount of `'lots'` is stored, `fromSession()` refuses the data, and the value reads back as its map (see [Reading back](#reading-back)) until a write by path puts an amount the class takes there again.
+
 ## Converters
 
 A class the application does not own gets a converter. It names its classes, each with `true` when its subclasses are handled too, and turns an object into data and back:

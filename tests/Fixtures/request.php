@@ -25,6 +25,10 @@ declare(strict_types=1);
  *       takes "counter" with getLocked(), raises "held", keeps it for holdMs,
  *       then sets it to "held" or releases it, and goes on for holdMs more
  *       before its end
+ *   php request.php price <prefix> <id> <amount|currency> <times>
+ *       that many requests, each changing one field of the Money at "price"
+ *       by path: the amount by 1 with increment(), or the currency to the
+ *       next string, "EUS" after "EUR", with update(), slowly
  */
 
 use Artigo\Session\RealtimeSession;
@@ -142,6 +146,23 @@ $result = match ($mode) {
         });
 
         return $outcome;
+    })(),
+    'price' => (static function () use ($request, $arguments): array {
+        $field = $arguments[4] ?? 'amount';
+        $times = (int) ($arguments[5] ?? 0);
+
+        for ($i = 0; $i < $times; ++$i) {
+            $request(static fn (RealtimeSession $session): mixed => 'amount' === $field
+                ? $session->increment(['price', 'amount'])
+                : $session->update(['price', 'currency'], static function (mixed $currency): string {
+                    // a slow read-change-write: a write of the whole object would lose the other field's
+                    usleep(500);
+
+                    return str_increment(is_string($currency) && '' !== $currency ? $currency : 'AAA');
+                }));
+        }
+
+        return ['changed' => $times];
     })(),
     default => ['error' => 'unknown mode '.$mode],
 };

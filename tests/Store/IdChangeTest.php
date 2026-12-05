@@ -214,14 +214,16 @@ final class IdChangeTest extends StoreTestCase
         $newId = self::id();
         $this->store()->set($id, ['a'], 1);
         $spy = Connection::connect(new SpyRedis());
-        $spy->setOption(\Redis::OPT_READ_TIMEOUT, 0.25);
+        $spy->setOption(\Redis::OPT_READ_TIMEOUT, 0.5);
         $busy = false;
         $spy->before = function (string $command, mixed ...$arguments) use ($step, &$busy): void {
             $function = $arguments[0] ?? null;
 
             if (!$busy && 'FCALL' === $command && \is_string($function) && str_ends_with($function, $step)) {
                 $busy = true;
-                $this->keepBusy(400);
+                // past the first try's timeout and over within the second's:
+                // a busy time from about 0.55 s to 1.05 s passes
+                $this->keepBusy(700);
             }
         };
         $store = new RedisJsonSessionStore($spy, $this->prefix, 60);
@@ -229,6 +231,44 @@ final class IdChangeTest extends StoreTestCase
         self::assertTrue($store->rename($id, $newId));
 
         self::assertTrue($busy, 'the server was busy at the step');
+        self::assertSame(['a' => 1], $this->store()->all($newId));
+        self::assertSame(SessionState::Ended, $this->store()->touch($id)->state);
+        self::assertFalse($this->exists($this->movingKey($id)), 'nothing is left aside');
+        $calls = array_column($spy->functionCalls(), 0);
+        self::assertSame(2, \count(array_keys($calls, RedisJsonSessionStore::libraryName().$step, true)), 'asked twice');
+    }
+
+    /**
+     * The same without a timeout: the server runs the step, and its answer
+     * is lost on the way back, as a dropped connection loses it. The step is
+     * asked once more, and the session arrives all the same.
+     */
+    #[DataProvider('steps')]
+    public function testAStepThatRanAndWhoseAnswerWasLostIsAskedOnceMore(string $step): void
+    {
+        $id = self::id();
+        $newId = self::id();
+        $this->store()->set($id, ['a'], 1);
+        $spy = Connection::connect(new SpyRedis());
+        $ran = false;
+        $spy->before = function (string $command, mixed ...$arguments) use ($step, &$ran): void {
+            $function = $arguments[0] ?? null;
+
+            if (!$ran && 'FCALL' === $command && \is_string($function) && str_ends_with($function, $step)) {
+                $ran = true;
+                // the very same call, on a connection of its own
+                $this->redis->clearLastError();
+                $this->redis->rawCommand($command, ...$arguments);
+                self::assertNull($this->redis->getLastError(), 'the server ran the step');
+
+                throw new \RedisException('read error on connection');
+            }
+        };
+        $store = new RedisJsonSessionStore($spy, $this->prefix, 60);
+
+        self::assertTrue($store->rename($id, $newId));
+
+        self::assertTrue($ran, 'the answer of the step was lost');
         self::assertSame(['a' => 1], $this->store()->all($newId));
         self::assertSame(SessionState::Ended, $this->store()->touch($id)->state);
         self::assertFalse($this->exists($this->movingKey($id)), 'nothing is left aside');
