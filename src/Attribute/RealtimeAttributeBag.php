@@ -338,7 +338,8 @@ final class RealtimeAttributeBag implements AttributeBagInterface, \IteratorAggr
      * read and write there until release(), or a set() or update() of exactly
      * that path, or the end of the request, and no longer than its lifetime:
      * a write there after that throws LockException. In a read-only request
-     * it takes no lock, since every write is dropped, and reads the value.
+     * it takes no lock, since every write of an attribute is dropped, and
+     * reads the value.
      *
      * @param list<string> $path
      *

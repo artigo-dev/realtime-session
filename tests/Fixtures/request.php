@@ -19,6 +19,8 @@ declare(strict_types=1);
  *       count requests, each setting the attribute <name><i> to i
  *   php request.php update <prefix> <id> <times>
  *       that many requests, each adding 1 to "counter" with update(), slowly
+ *   php request.php deep <prefix> <id> <field> <times>
+ *       the same for the field <field> of the map at checkout.shipping.address
  *   php request.php hold <prefix> <id> <holdMs> <set|release>
  *       takes "counter" with getLocked(), raises "held", keeps it for holdMs,
  *       then sets it to "held" or releases it, and goes on for holdMs more
@@ -92,6 +94,21 @@ $result = match ($mode) {
         for ($i = 0; $i < $times; ++$i) {
             $request(static fn (RealtimeSession $session): mixed => $session->update('counter', static function (mixed $counter): int {
                 // a slow read-change-write: without the lock another request would write in between
+                usleep(500);
+
+                return (is_int($counter) ? $counter : 0) + 1;
+            }));
+        }
+
+        return ['updated' => $times];
+    })(),
+    'deep' => (static function () use ($request, $arguments): array {
+        $path = ['checkout', 'shipping', 'address', $arguments[4] ?? 'a'];
+        $times = (int) ($arguments[5] ?? 0);
+
+        for ($i = 0; $i < $times; ++$i) {
+            $request(static fn (RealtimeSession $session): mixed => $session->update($path, static function (mixed $counter): int {
+                // a slow read-change-write: a write of the whole map would lose the other field's
                 usleep(500);
 
                 return (is_int($counter) ? $counter : 0) + 1;

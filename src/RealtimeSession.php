@@ -139,12 +139,15 @@ final class RealtimeSession extends Session
     }
 
     /**
-     * Whether this request takes no more writes: a migrate(true) or an
-     * invalidate() of it threw, at a login say, and the session stayed on
-     * its old id. Writes are dropped from then on, so the login is not
-     * signed in on that id, and reads answer what is stored; the response
-     * sends no cookie. An id change that succeeds later in the request,
-     * invalidate() say, ends it; the next request starts without it.
+     * Whether this request takes no more writes but flash messages: a
+     * migrate(true) or an invalidate() of it threw, at a login say, and the
+     * session stayed on its old id. Every other write is dropped from then
+     * on, so the login is not signed in on that id, and reads answer what is
+     * stored; the response sends no cookie. Flash messages are still stored
+     * while the session the browser came with is still there, so the next
+     * page shows them; otherwise they are dropped, and so is one the store
+     * fails at, which is logged. An id change that succeeds later in the
+     * request, invalidate() say, ends it; the next request starts without it.
      */
     public function isReadOnly(): bool
     {

@@ -46,7 +46,7 @@ final class CookieCasesTest extends SessionTestCase
     /**
      * What a request whose id change failed logs at its first dropped write.
      */
-    private const DROPPED = 'The session id could not be changed, so what this request writes to the session from now on is not stored.';
+    private const DROPPED = 'The session id could not be changed, so what this request writes to the session from now on is not stored, but flash messages on the session it arrived with.';
 
     public function testAnExistingSessionReadOnlySendsNothing(): void
     {

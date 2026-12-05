@@ -11,10 +11,12 @@ declare(strict_types=1);
 
 namespace Artigo\Session\Storage;
 
+use Artigo\Session\Flash\RealtimeFlashBag;
 use Artigo\Session\Store\SessionState;
 use Artigo\Session\Store\SessionStatus;
 use Artigo\Session\Store\SessionStoreInterface;
 use Artigo\Session\Store\SlowIdChangeException;
+use Artigo\Session\Store\StoreException;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Session\SessionBagInterface;
 use Symfony\Component\HttpFoundation\Session\Storage\SessionStorageInterface;
@@ -68,11 +70,16 @@ use Symfony\Contracts\Service\ResetInterface;
  * every lock the store holds.
  *
  * A regenerate(true) that throws, at its move, its end() or before them,
- * makes the request read-only (see isReadOnly()): every later write of it
- * is dropped, so a login's token, which the firewall writes at the response
- * whatever the move did, never signs in an id that did not change. A
- * regenerate(false) that throws does not: its id stays as live as a copy
- * leaves it.
+ * makes the request read-only (see isReadOnly()): it stores nothing more
+ * but flash messages, so a login's token, which the firewall writes at the
+ * response whatever the move did, never signs in an id that did not change.
+ * The flash messages go to the browser's own session, so that a message
+ * about the failed login reaches the next page: the id the request came
+ * with, when it had its document as the storage started on it and the
+ * request is still on it. On any other id they are dropped, so they never
+ * create a document or issue an id; so is one the store cannot write, which
+ * is logged and not thrown. A regenerate(false) that throws does not make
+ * the request read-only: its id stays as live as a copy leaves it.
  *
  * save() gives back the locks, writes back the bags that are not this
  * package's, and asks the store once what the id stands for; the session
@@ -82,7 +89,8 @@ use Symfony\Contracts\Service\ResetInterface;
  *
  * One store object is one holder of locks: give each request served at the
  * same time a store of its own. save() and reset() give back every lock it
- * holds.
+ * holds; reset() logs a lock it could not give back, which expires by its
+ * lifetime.
  */
 final class RealtimeSessionStorage implements SessionStorageInterface, ResetInterface
 {
@@ -131,6 +139,14 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
     private bool $started = false;
 
     /**
+     * The id handed in, when it had its document as the storage started on
+     * it: the browser's own session, the one place a read-only request still
+     * stores flash messages. Null for an id this storage issued, one handed
+     * in without a document, and once the request left the id.
+     */
+    private ?string $arrivedOn = null;
+
+    /**
      * Whether another request ended an id of this one: the id handed in,
      * before this request or while it ran, or one this request moved to.
      */
@@ -144,8 +160,8 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
 
     /**
      * Whether an id change of this request failed and left the session on
-     * its old id: the request's writes are dropped until an id change
-     * succeeds.
+     * its old id: the request's writes, but flash messages on the session it
+     * arrived with, are dropped until an id change succeeds.
      */
     private bool $readOnly = false;
 
@@ -231,6 +247,9 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
                 // no document: the id is not taken over
                 SessionState::Empty => $status->hasDocument ? self::DOCUMENT : self::UNADOPTED,
             };
+            // an id handed in after the id change failed is not the
+            // session the request arrived with
+            $this->arrivedOn = !$this->readOnly && self::DOCUMENT === $this->state ? $this->id : null;
             // the browser may hold the cookie of the id that replaced it
             $this->endedElsewhere = $status->isEnded();
         } elseif (self::DOCUMENT === $this->state) {
@@ -276,6 +295,7 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
 
         $this->id = $id;
         $this->state = null;
+        $this->arrivedOn = null;
         $this->endedElsewhere = false;
         $this->metadataInitialized = false;
     }
@@ -382,15 +402,22 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
      * Gives back every lock, makes the store forget what it learnt of ids,
      * and forgets the id, its state, the statuses and whether the request
      * was read-only, so that nothing of one request reaches the next one of
-     * a worker.
+     * a worker. It throws nothing of the store's: a failure of the store is
+     * logged as a warning, and everything else is forgotten all the same.
      */
     public function reset(): void
     {
         try {
             $this->store->reset();
+        } catch (\Throwable $e) {
+            // the next request starts clean all the same: a lock that could
+            // not be given back expires by its lifetime; the message of a
+            // store's error carries no id
+            $this->logger?->warning('The session store could not give back its locks at the reset; they expire by themselves: {message}', ['message' => $e->getMessage()]);
         } finally {
             $this->id = '';
             $this->state = null;
+            $this->arrivedOn = null;
             $this->started = false;
             $this->endedElsewhere = false;
             $this->cleared = false;
@@ -429,14 +456,17 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
     }
 
     /**
-     * Whether the request takes no more writes: an id change of it, by
-     * regenerate(true), threw, and the session stays on its old id, or is
-     * aside until a later request puts it back there. From then on every
-     * write of the request is dropped, at save() too, which renews nothing
-     * then, and logged once as a warning; reads answer what is stored, and
-     * the session listener sends no cookie. An id change that succeeds later
-     * in the request ends it, as the request is on another id then; so does
-     * reset().
+     * Whether the request takes no more writes but flash messages: an id
+     * change of it, by regenerate(true), threw, and the session stays on its
+     * old id, or is aside until a later request puts it back there. From
+     * then on every other write of the request is dropped, at save() too,
+     * which renews nothing then, and logged once as a warning; reads answer
+     * what is stored, and the session listener sends no cookie. Flash
+     * messages are added, set and taken on the id the request arrived with,
+     * while that is the browser's own session and still stored; otherwise
+     * they are dropped too, and one the store fails to take is dropped and
+     * logged. An id change that succeeds later in the request ends it, as
+     * the request is on another id then; so does reset().
      */
     public function isReadOnly(): bool
     {
@@ -586,6 +616,78 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
     }
 
     /**
+     * The id a flash message is written to: as writeId(), and in a read-only
+     * request the browser's own session, so that a message about the failed
+     * login reaches the next page. The flash bag of this package takes this
+     * way, passing itself, and writes under its bag's storage key; a
+     * RealtimeFlashBag an application builds on another bag's key writes
+     * there, as it can through the store directly.
+     *
+     * @internal for the flash bag of this package
+     */
+    public function flashWriteId(RealtimeFlashBag $bag, string $operation): ?string
+    {
+        // in a read-only request the write leaves a clear() before it in
+        // force: the clear's removal of the attributes was dropped, so a
+        // regenerate(true) after it ends the session instead of moving them
+        return $this->readOnly ? $this->arrivalId($operation) : $this->writeId($operation);
+    }
+
+    /**
+     * The id flash messages are taken from: as removeId(), and in a read-only
+     * request the browser's own session. The flash bag of this package takes
+     * this way, passing itself, and takes from its bag's storage key; a
+     * RealtimeFlashBag an application builds on another bag's key takes from
+     * there, as it can through the store directly.
+     *
+     * @internal for the flash bag of this package
+     */
+    public function flashRemoveId(RealtimeFlashBag $bag, string $operation): ?string
+    {
+        return $this->readOnly ? $this->arrivalId($operation) : $this->removeId($operation);
+    }
+
+    /**
+     * Tells a flash write that failed in the store: in a read-only request
+     * the write is dropped and logged, so that the response of a failed
+     * login is still sent; in any other request the failure is thrown.
+     *
+     * @internal for the flash bag of this package
+     *
+     * @throws StoreException the failure, when the request is not read-only
+     */
+    public function flashFailed(RealtimeFlashBag $bag, string $operation, StoreException $failure): void
+    {
+        if (!$this->readOnly) {
+            throw $failure;
+        }
+
+        // the message of a store's error carries no id
+        $this->logger?->warning('The session store failed at a flash message after the session id could not be changed; the {operation} was not finished: {message}', ['operation' => $operation, 'message' => $failure->getMessage()]);
+    }
+
+    /**
+     * The id a read-only request arrived with, while it is the browser's own
+     * session: it had its document as the storage started, the request is
+     * still on it and it is not ended. Otherwise null, logged as a dropped
+     * write: no document is created and no id issued, as the response sends
+     * no cookie.
+     */
+    private function arrivalId(string $operation): ?string
+    {
+        $this->start();
+        $this->noteEndedByStore();
+
+        if (null === $this->arrivedOn || self::ENDED === $this->state) {
+            $this->refuse($operation);
+
+            return null;
+        }
+
+        return $this->id;
+    }
+
+    /**
      * The id locks are given back on.
      *
      * @internal for the bags of this package
@@ -660,6 +762,7 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
         }
 
         $this->id = $newId;
+        $this->arrivedOn = null;
     }
 
     /**
@@ -731,7 +834,7 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
         }
 
         $this->refusalLogged = true;
-        $this->logger?->warning('The session id could not be changed, so what this request writes to the session from now on is not stored.', ['operation' => $operation]);
+        $this->logger?->warning('The session id could not be changed, so what this request writes to the session from now on is not stored, but flash messages on the session it arrived with.', ['operation' => $operation]);
     }
 
     private function touchAtSave(): SessionStatus
@@ -866,6 +969,7 @@ final class RealtimeSessionStorage implements SessionStorageInterface, ResetInte
     {
         $this->id = self::generateId();
         $this->state = self::FRESH;
+        $this->arrivedOn = null;
     }
 
     private function initializeMetadata(?SessionStatus $status): void

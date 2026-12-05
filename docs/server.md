@@ -31,11 +31,15 @@ Every key of the package expires by itself: a document after the session's lifet
 
 So give the sessions a server of their own with `noeviction`, Redis's default policy. `maxmemory` and `maxmemory-policy` hold for the whole server, all its databases: a cache in another database fills the same memory, and a cache needs a policy that evicts.
 
-A server that is full under `noeviction` goes on with what frees memory or holds it level: a session starts and is read, a logout ends it, values and flashes are removed and taken, and locks are given back. What adds data is refused, changes nothing and throws a `StoreException` that carries the server's OOM error: a write (`set()`, `increment()`, `append()`, a flash added), taking a lock (`update()`, `getLocked()`), and a login's id change. An id change the server refuses between its two steps is put back on the old id. Either way the login is not signed in: the request writes nothing more to the session, sends no cookie, and the visitor signs in again.
+A server that is full under `noeviction` goes on with what frees memory or holds it level: a session starts and is read, a logout ends it, values and flashes are removed and taken, and locks are given back. What adds data is refused, changes nothing and throws a `StoreException` that carries the server's OOM error: a write (`set()`, `increment()`, `append()`, a flash added), taking a lock (`update()`, `getLocked()`), and a login's id change. An id change the server refuses between its two steps is put back on the old id. Either way the login is not signed in: the request stores nothing more in the session but flash messages, sends no cookie, and the visitor signs in again. A flash message the full server refuses in that request is dropped and logged as a warning, not thrown, so the response that tells the visitor still goes out.
 
 ## Replicas and failover
 
 The store takes a write as done once the master has answered it, and waits for no replica. Redis copies writes to its replicas afterwards, so when a master fails and a replica takes its place, what happened in the last moment before the failure may be missing there: a lock taken, a step of an id change, the end of a logout. That holds for any session kept in Redis.
+
+## Ids in errors and logs
+
+The package keeps session ids out of its own exception messages, log lines and stack frames: every parameter of it that takes an id is marked `#[\SensitiveParameter]`. Symfony's `Session::setId()` is not, so while `zend.exception_ignore_args` is off its frame carries the id when the storage refuses it with an `InvalidArgumentException`, and when `setId()` is called after the session started and the storage throws a `LogicException`. A printed stack trace shows the first characters of the id; the frames themselves, read with `getTrace()` or kept by Symfony's `FlattenException` for an error page or a log, hold the whole value. Keep the setting on in production, as `php.ini-production` sets it; PHP's built-in default is off.
 
 ## Redis users
 

@@ -257,24 +257,23 @@ final class RealtimeSessionListener implements EventSubscriberInterface, ResetIn
 
     /**
      * Gives back the locks of the sessions handed out and forgets their ids,
-     * for the next request of a worker.
+     * for the next request of a worker. It never throws: a lock that could
+     * not be given back is logged by its storage and expires by its
+     * lifetime, and every other session is reset all the same.
      */
     public function reset(): void
     {
         $sessions = $this->sessions;
         $this->sessions = [];
-        $failure = null;
 
         foreach ($sessions as $session) {
             try {
                 $session->getStorage()->reset();
-            } catch (\Throwable $e) {
-                $failure ??= $e;
+            } catch (\Throwable) {
+                // a storage logs a failure of its store itself, so only its
+                // logger failing gets here; the storage forgot the request
+                // all the same, and the next sessions are reset too
             }
-        }
-
-        if (null !== $failure) {
-            throw $failure;
         }
     }
 

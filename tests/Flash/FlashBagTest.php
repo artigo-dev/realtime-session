@@ -14,10 +14,13 @@ namespace Artigo\Session\Tests\Flash;
 use Artigo\Session\Flash\RealtimeFlashBag;
 use Artigo\Session\Storage\RealtimeSessionStorage;
 use Artigo\Session\Store\LockException;
+use Artigo\Session\Store\RedisJsonSessionStore;
 use Artigo\Session\Store\StoreException;
+use Artigo\Session\Tests\Connection;
 use Artigo\Session\Tests\Note;
 use Artigo\Session\Tests\RecordingStore;
 use Artigo\Session\Tests\SessionTestCase;
+use Artigo\Session\Tests\Store\SpyRedis;
 
 /**
  * Symfony's FlashBagTest on RealtimeFlashBag. The message its setUp() hands to
@@ -226,6 +229,40 @@ final class FlashBagTest extends SessionTestCase
 
         self::assertSame(['remove', 'set', 'set'], $refused);
         self::assertSame(['notice' => ['first'], 'error' => ['second']], $this->document($id)['_symfony_flashes'] ?? null);
+    }
+
+    /**
+     * The store fails at the removal of a setAll() and at giving the bag's
+     * lock back after it: the removal's failure is the one thrown, the
+     * messages stay, and the lock is left to expire.
+     */
+    public function testASetAllWhoseRemovalAndReleaseFailThrowsTheRemovalsFailure(): void
+    {
+        $id = $this->sessionStorage->getId();
+        $spy = Connection::connect(new SpyRedis());
+        $storage = $this->storage(new RedisJsonSessionStore($spy, $this->prefix, 60, lockTtlMs: 3_000));
+        $storage->setId($id);
+        $bag = new RealtimeFlashBag($storage);
+        $storage->start();
+        $spy->before = static function (string $command, mixed ...$arguments): void {
+            $function = array_values($arguments)[0] ?? null;
+
+            if ('FCALL' === $command && \is_string($function) && (str_ends_with($function, '_remove') || str_ends_with($function, '_release'))) {
+                throw new \RedisException('read error on connection');
+            }
+        };
+
+        try {
+            $bag->setAll(['error' => ['Bar']]);
+            self::fail('setAll() went through');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('_remove"', $e->getMessage(), 'the first failure is the one thrown');
+        } finally {
+            $spy->before = null;
+        }
+
+        self::assertSame($this->array, $this->document($id)['_symfony_flashes'] ?? null);
+        self::assertGreaterThan(0, $this->redis->pttl($this->documentKey($id).':lock:["_symfony_flashes"]'), 'the lock expires by itself');
     }
 
     private function sessionStorageOn(string $id): RealtimeSessionStorage

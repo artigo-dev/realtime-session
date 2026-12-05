@@ -13,6 +13,7 @@ namespace Artigo\Session\Flash;
 
 use Artigo\Session\Storage\RealtimeSessionStorage;
 use Artigo\Session\Store\LockException;
+use Artigo\Session\Store\StoreException;
 use Artigo\Session\Store\UnstorableValueException;
 use Symfony\Component\HttpFoundation\Session\Flash\FlashBagInterface;
 
@@ -20,6 +21,15 @@ use Symfony\Component\HttpFoundation\Session\Flash\FlashBagInterface;
  * Flash messages in the store: add() appends to the type's list, get() and
  * all() read and remove in one step, so a message is shown by one request
  * only, and two requests adding at the same time both keep theirs.
+ *
+ * A request whose id change failed (see RealtimeSession::isReadOnly())
+ * stores nothing more but flash messages: they are added, set and taken on
+ * the session the browser arrived with, while it is stored and the request
+ * is still on it, so that a message about the failed login reaches the next
+ * page. On any other id, and while the session is aside, they are dropped as
+ * every write is. A write the store fails at is dropped there too and logged
+ * as a warning, so that the failed login still gets its response; get() and
+ * all() throw as in any request when the store cannot be read.
  */
 final class RealtimeFlashBag implements FlashBagInterface
 {
@@ -58,15 +68,21 @@ final class RealtimeFlashBag implements FlashBagInterface
 
     /**
      * @throws UnstorableValueException for an object the store cannot store; no id is issued for it
+     * @throws StoreException           when the store fails, but in a read-only request
      */
     public function add(string $type, mixed $message): void
     {
         // refused before the id is asked for, which may issue one
         $this->storage->getStore()->validate([$this->storageKey, $type], $message);
-        $id = $this->storage->writeId('add');
 
-        if (null !== $id && !$this->storage->getStore()->append($id, [$this->storageKey, $type], $message)) {
-            $this->storage->dropped('add');
+        try {
+            $id = $this->storage->flashWriteId($this, 'add');
+
+            if (null !== $id && !$this->storage->getStore()->append($id, [$this->storageKey, $type], $message)) {
+                $this->storage->dropped('add');
+            }
+        } catch (StoreException $e) {
+            $this->storage->flashFailed($this, 'add', $e);
         }
     }
 
@@ -74,14 +90,20 @@ final class RealtimeFlashBag implements FlashBagInterface
      * @param string|array<mixed> $messages
      *
      * @throws UnstorableValueException for an object the store cannot store; no id is issued for it
+     * @throws StoreException           when the store fails, but in a read-only request
      */
     public function set(string $type, string|array $messages): void
     {
         $this->storage->getStore()->validate([$this->storageKey, $type], (array) $messages);
-        $id = $this->storage->writeId('set');
 
-        if (null !== $id && !$this->storage->getStore()->set($id, [$this->storageKey, $type], (array) $messages)) {
-            $this->storage->dropped('set');
+        try {
+            $id = $this->storage->flashWriteId($this, 'set');
+
+            if (null !== $id && !$this->storage->getStore()->set($id, [$this->storageKey, $type], (array) $messages)) {
+                $this->storage->dropped('set');
+            }
+        } catch (StoreException $e) {
+            $this->storage->flashFailed($this, 'set', $e);
         }
     }
 
@@ -109,8 +131,9 @@ final class RealtimeFlashBag implements FlashBagInterface
     }
 
     /**
-     * Reads and removes the type's messages in one step. When the removal is
-     * dropped, in a read-only request, it answers the messages it leaves.
+     * Reads and removes the type's messages in one step, in a read-only
+     * request too. When the removal is dropped, it answers what a read
+     * answers.
      *
      * @param array<mixed> $default
      *
@@ -118,7 +141,7 @@ final class RealtimeFlashBag implements FlashBagInterface
      */
     public function get(string $type, array $default = []): array
     {
-        $id = $this->storage->removeId('get');
+        $id = $this->storage->flashRemoveId($this, 'get');
 
         if (null === $id) {
             return $this->peek($type, $default);
@@ -128,14 +151,14 @@ final class RealtimeFlashBag implements FlashBagInterface
     }
 
     /**
-     * Reads and removes every message in one step. When the removal is
-     * dropped, in a read-only request, it answers the messages it leaves.
+     * Reads and removes every message in one step, in a read-only request
+     * too. When the removal is dropped, it answers what a read answers.
      *
      * @return array<mixed>
      */
     public function all(): array
     {
-        $id = $this->storage->removeId('all');
+        $id = $this->storage->flashRemoveId($this, 'all');
 
         if (null === $id) {
             return $this->peekAll();
@@ -148,12 +171,15 @@ final class RealtimeFlashBag implements FlashBagInterface
 
     /**
      * Replaces every message while the bag is locked, so no other request adds
-     * one in between.
+     * one in between. The lock is given back however the replacement ends;
+     * when the store fails at the replacement and at giving the lock back,
+     * the first failure is the one thrown, and the lock expires by itself.
      *
      * @param array<mixed> $messages
      *
      * @throws UnstorableValueException for an object the store cannot store; nothing is removed or written then
      * @throws LockException            when the bag's lock is not free in time, or its lifetime ran out before a write; what was removed and written before stays
+     * @throws StoreException           when the store fails, but in a read-only request
      */
     public function setAll(array $messages): void
     {
@@ -164,30 +190,14 @@ final class RealtimeFlashBag implements FlashBagInterface
             $store->validate([$this->storageKey, (string) $type], $typeMessages);
         }
 
-        $id = $this->storage->writeId('setAll');
-
-        if (null === $id) {
-            return;
-        }
-
-        $store->lock($id, [$this->storageKey]);
-
         try {
-            if (!$store->remove($id, [$this->storageKey])) {
+            $id = $this->storage->flashWriteId($this, 'setAll');
+
+            if (null !== $id && !$this->replaceAll($id, $messages)) {
                 $this->storage->dropped('setAll');
-
-                return;
             }
-
-            foreach ($messages as $type => $typeMessages) {
-                if (!$store->set($id, [$this->storageKey, (string) $type], $typeMessages)) {
-                    $this->storage->dropped('setAll');
-
-                    return;
-                }
-            }
-        } finally {
-            $store->release($id, [$this->storageKey]);
+        } catch (StoreException $e) {
+            $this->storage->flashFailed($this, 'setAll', $e);
         }
     }
 
@@ -212,6 +222,58 @@ final class RealtimeFlashBag implements FlashBagInterface
     public function clear(): array
     {
         return $this->all();
+    }
+
+    /**
+     * Replaces every message while the bag is locked; false when the store
+     * dropped a write, as the id is ended. The lock is given back however
+     * the replacement ends.
+     *
+     * @param array<mixed> $messages
+     */
+    private function replaceAll(#[\SensitiveParameter] string $id, array $messages): bool
+    {
+        $store = $this->storage->getStore();
+        $store->lock($id, [$this->storageKey]);
+
+        try {
+            $written = $this->removeAndSet($id, $messages);
+        } catch (\Throwable $e) {
+            try {
+                $store->release($id, [$this->storageKey]);
+            } catch (StoreException) {
+                // the lock expires by itself; the first failure is the one told
+            }
+
+            throw $e;
+        }
+
+        $store->release($id, [$this->storageKey]);
+
+        return $written;
+    }
+
+    /**
+     * Removes every message and writes the new ones; false when the store
+     * dropped a write, as the id is ended.
+     *
+     * @param array<mixed> $messages
+     */
+    private function removeAndSet(#[\SensitiveParameter] string $id, array $messages): bool
+    {
+        $store = $this->storage->getStore();
+
+        if (!$store->remove($id, [$this->storageKey])) {
+            return false;
+        }
+
+        foreach ($messages as $type => $typeMessages) {
+            if (!$store->set($id, [$this->storageKey, (string) $type], $typeMessages)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

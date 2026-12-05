@@ -16,11 +16,13 @@ use Artigo\Session\RealtimeSession;
 use Artigo\Session\RealtimeSessionFactory;
 use Artigo\Session\Storage\RealtimeSessionStorage;
 use Artigo\Session\Storage\RealtimeSessionStorageFactory;
-use Artigo\Session\Store\StoreException;
+use Artigo\Session\Store\SessionStoreInterface;
 use Artigo\Session\Tests\FailingStore;
 use Artigo\Session\Tests\ServiceContainer;
 use Artigo\Session\Tests\SessionTestCase;
+use Artigo\Session\Tests\TestLogger;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Psr\Log\AbstractLogger;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Cookie;
 use Symfony\Component\HttpFoundation\Request;
@@ -1018,33 +1020,56 @@ final class SessionListenerTest extends SessionTestCase
         self::assertTrue($response->headers->hasCacheControlDirective('public'));
     }
 
-    public function testResetResetsEverySessionAndThrowsTheFirstFailure(): void
+    /**
+     * The store of the first session fails at the reset, its connection lost
+     * say: the reset throws nothing, the failure is logged once, and the
+     * session after it is reset and gives its lock back all the same.
+     */
+    public function testResetResetsEverySessionAndThrowsNothingWhenAStoreFails(): void
     {
-        $store = $this->store();
-        $failing = $this->listener([], new RealtimeSessionStorageFactory(new FailingStore($store)));
-        $kernel = $this->createStub(HttpKernelInterface::class);
-        $first = new Request();
-        $failing->onKernelRequest(new RequestEvent($kernel, $first, HttpKernelInterface::MAIN_REQUEST));
-        $firstSession = $first->getSession();
-        $second = new Request();
-        $failing->onKernelRequest(new RequestEvent($kernel, $second, HttpKernelInterface::MAIN_REQUEST));
-        $secondSession = $second->getSession();
-        self::assertInstanceOf(RealtimeSession::class, $firstSession);
-        self::assertInstanceOf(RealtimeSession::class, $secondSession);
-        $firstSession->setId($this->liveId());
-        $secondSession->setId($this->liveId());
+        $logger = new TestLogger();
+        [$listener, $firstSession, $secondSession, $lock] = $this->twoSessionsTheFirstOnAFailingStore($logger);
 
         try {
-            $failing->reset();
-            self::fail('The failure of the store was not thrown.');
-        } catch (StoreException) {
+            $listener->reset();
+        } catch (\Throwable $e) {
+            self::fail('the reset threw: '.$e->getMessage());
         }
 
         self::assertSame('', $firstSession->getId());
         self::assertSame('', $secondSession->getId());
+        self::assertFalse($this->exists($lock), 'the session after the failing one gave its lock back');
+        self::assertSame(['The session store could not give back its locks at the reset; they expire by themselves: The connection was lost.'], $logger->messages('warning'));
 
         // the next reset has nothing left to reset
-        $failing->reset();
+        $listener->reset();
+        self::assertCount(1, $logger->messages('warning'));
+    }
+
+    /**
+     * The logger fails as well while the storage tells the failure of its
+     * store: the storage forgets the request all the same, and the reset
+     * goes on with the next session and throws nothing.
+     */
+    public function testResetGoesOnWhenTheLoggerOfAFailingStoreFailsToo(): void
+    {
+        $logger = new class extends AbstractLogger {
+            public function log($level, string|\Stringable $message, array $context = []): void
+            {
+                throw new \RuntimeException('The log cannot be written.');
+            }
+        };
+        [$listener, $firstSession, $secondSession, $lock] = $this->twoSessionsTheFirstOnAFailingStore($logger);
+
+        try {
+            $listener->reset();
+        } catch (\Throwable $e) {
+            self::fail('the reset threw: '.$e->getMessage());
+        }
+
+        self::assertSame('', $firstSession->getId());
+        self::assertSame('', $secondSession->getId());
+        self::assertFalse($this->exists($lock), 'the session after the failing one gave its lock back');
     }
 
     public function testWithoutASessionFactoryNoSessionIsMade(): void
@@ -1165,5 +1190,42 @@ final class SessionListenerTest extends SessionTestCase
         $terminate = RealtimeSessionListener::getSubscribedEvents()[KernelEvents::TERMINATE] ?? null;
 
         self::assertSame(['onKernelTerminate', -2048], $terminate);
+    }
+
+    /**
+     * A listener that handed out two sessions: the first on a store that
+     * fails every call but touch(), the second on a working one, holding a
+     * lock.
+     *
+     * @return array{RealtimeSessionListener, RealtimeSession, RealtimeSession, string} the listener, the sessions and the
+     *                                                                                  key of the second one's lock
+     */
+    private function twoSessionsTheFirstOnAFailingStore(LoggerInterface $logger): array
+    {
+        $stores = [new FailingStore($this->store()), $this->store()];
+        $factory = new RealtimeSessionStorageFactory(static function () use (&$stores): SessionStoreInterface {
+            $store = array_shift($stores);
+            self::assertNotNull($store);
+
+            return $store;
+        }, logger: $logger);
+        $listener = $this->listener([], $factory);
+        $kernel = $this->createStub(HttpKernelInterface::class);
+        $first = new Request();
+        $first->cookies->set('PHPSESSID', $this->liveId());
+        $listener->onKernelRequest(new RequestEvent($kernel, $first, HttpKernelInterface::MAIN_REQUEST));
+        $firstSession = $first->getSession();
+        $id = $this->liveId(['counter' => 1]);
+        $second = new Request();
+        $second->cookies->set('PHPSESSID', $id);
+        $listener->onKernelRequest(new RequestEvent($kernel, $second, HttpKernelInterface::MAIN_REQUEST));
+        $secondSession = $second->getSession();
+        self::assertInstanceOf(RealtimeSession::class, $firstSession);
+        self::assertInstanceOf(RealtimeSession::class, $secondSession);
+        $secondSession->getLocked('counter');
+        $lock = $this->documentKey($id).':lock:["_sf2_attributes","counter"]';
+        self::assertTrue($this->exists($lock));
+
+        return [$listener, $firstSession, $secondSession, $lock];
     }
 }

@@ -11,10 +11,13 @@ declare(strict_types=1);
 
 namespace Artigo\Session\Tests\Store;
 
+use Artigo\Session\Flash\RealtimeFlashBag;
+use Artigo\Session\Storage\RealtimeSessionStorage;
 use Artigo\Session\Store\LockException;
 use Artigo\Session\Store\RedisJsonSessionStore;
 use Artigo\Session\Store\StoreException;
 use Artigo\Session\Tests\Connection;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * With zend.exception_ignore_args off, a trace keeps the arguments of each
@@ -127,6 +130,59 @@ final class TraceArgumentsTest extends StoreTestCase
             }
 
             Connection::sweep($admin, $this->prefix.':*');
+        }
+    }
+
+    /**
+     * Each flash write and the step of the store it fails at.
+     *
+     * @return iterable<string, array{string, \Closure(RealtimeFlashBag): void}>
+     */
+    public static function failingFlashWrites(): iterable
+    {
+        yield 'add' => ['append', static function (RealtimeFlashBag $bag): void {
+            $bag->add('notice', 'Saved.');
+        }];
+        yield 'set' => ['set', static function (RealtimeFlashBag $bag): void {
+            $bag->set('notice', ['Saved.']);
+        }];
+        yield 'setAll' => ['remove', static function (RealtimeFlashBag $bag): void {
+            $bag->setAll(['notice' => ['Saved.']]);
+        }];
+    }
+
+    /**
+     * A flash write the store fails at, in a request that is not read-only,
+     * throws the store's failure: no frame of the flash bag holds the id
+     * either.
+     *
+     * @param \Closure(RealtimeFlashBag): void $write
+     */
+    #[DataProvider('failingFlashWrites')]
+    public function testAFlashWriteTheStoreFailsAtThrowsWithoutTheId(string $step, \Closure $write): void
+    {
+        $id = self::id();
+        $this->store()->set($id, ['a'], 1);
+        $spy = Connection::connect(new SpyRedis());
+        $storage = new RealtimeSessionStorage($this->store(redis: $spy));
+        $storage->setId($id);
+        $bag = new RealtimeFlashBag($storage);
+        $storage->start();
+        $spy->before = static function (string $command, mixed ...$arguments) use ($step): void {
+            $function = $arguments[0] ?? null;
+
+            if ('FCALL' === $command && \is_string($function) && str_ends_with($function, '_'.$step)) {
+                throw new \RedisException('read error on connection');
+            }
+        };
+
+        try {
+            $write($bag);
+            self::fail('the write went through');
+        } catch (StoreException $e) {
+            self::assertCarriesNone([$id], $e);
+        } finally {
+            $spy->before = null;
         }
     }
 

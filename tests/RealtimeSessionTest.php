@@ -25,6 +25,11 @@ use PHPUnit\Framework\Attributes\DataProvider;
 final class RealtimeSessionTest extends SessionTestCase
 {
     /**
+     * A value four levels below an attribute.
+     */
+    private const DEEP = ['a', 'b', 'c', 'd'];
+
+    /**
      * @param \Closure(RealtimeSession): mixed $operation
      */
     #[DataProvider('operations')]
@@ -92,6 +97,298 @@ final class RealtimeSessionTest extends SessionTestCase
             'history' => ['b', 'c'],
         ], $this->storedAttributes($session->getId()));
         self::assertSame(['visits' => 2.5], $session->get('stats'));
+    }
+
+    /**
+     * The README's example of a value deep inside an attribute, run as it is
+     * written: each statement of its code in turn, its answer checked here
+     * and against the comment after it, and the attribute it leaves.
+     */
+    public function testTheReadmeExampleOfADeepValue(): void
+    {
+        $example = self::readmeExample('### A value deep inside an attribute');
+        $checkout = [
+            'shipping' => ['address' => ['city' => 'Vienna', 'zip' => '1010']],
+            'steps' => ['edits' => ['address' => 1], 'visited' => ['address']],
+        ];
+        $session = $this->session();
+
+        $answers = self::runAsWritten($session, array_map(static fn (array $line): string => $line['statement'], $example));
+
+        self::assertSame(['Vienna', '1010', 1, null, $checkout], $answers);
+        self::assertSame(['checkout' => $checkout], $this->storedAttributes($session->getId()));
+        self::assertSame([], $this->locks($session->getId()));
+
+        $commented = array_filter($example, static fn (array $line): bool => null !== $line['comment']);
+        self::assertSame([2, 4], array_keys($commented), 'the statements whose answer the README shows');
+
+        foreach ($commented as $index => $line) {
+            self::assertSame(eval('return '.$line['comment'].';'), $answers[$index], $line['statement']);
+        }
+    }
+
+    /**
+     * Each call that takes a path, four levels down, from nothing and onto a
+     * map whose other fields stay: what it answers and what it leaves.
+     *
+     * @return iterable<string, array{array<string, mixed>|null, \Closure(RealtimeSession): mixed, mixed, array<string, mixed>}>
+     */
+    public static function deepWrites(): iterable
+    {
+        $kept = static fn (mixed $value): array => ['a' => ['b' => ['c' => ['d' => $value, 'e' => 'kept'], 'f' => 'kept'], 'g' => 'kept']];
+        $alone = static fn (mixed $value): array => ['a' => ['b' => ['c' => ['d' => $value]]]];
+
+        yield 'update from nothing' => [null, static fn (RealtimeSession $session): mixed => $session->update(self::DEEP, static fn (mixed $d): string => null === $d ? 'first' : 'stored'), 'first', $alone('first')];
+        yield 'update onto a value' => [$kept(1), static fn (RealtimeSession $session): mixed => $session->update(self::DEEP, static fn (mixed $d): mixed => \is_int($d) ? $d + 1 : 'not stored'), 2, $kept(2)];
+        yield 'increment from nothing' => [null, static fn (RealtimeSession $session): mixed => $session->increment(self::DEEP, 2), 2, $alone(2)];
+        yield 'increment onto a number' => [$kept(1), static fn (RealtimeSession $session): mixed => $session->increment(self::DEEP, 2), 3, $kept(3)];
+        yield 'append from nothing' => [null, static function (RealtimeSession $session): mixed {
+            $session->append(self::DEEP, 'x', limit: 5);
+
+            return null;
+        }, null, $alone(['x'])];
+        yield 'append onto a list' => [$kept(['w']), static function (RealtimeSession $session): mixed {
+            $session->append(self::DEEP, 'x', limit: 5);
+
+            return null;
+        }, null, $kept(['w', 'x'])];
+    }
+
+    /**
+     * @param array<string, mixed>|null        $attributes
+     * @param \Closure(RealtimeSession): mixed $write
+     * @param array<string, mixed>             $left
+     */
+    #[DataProvider('deepWrites')]
+    public function testAWriteFourLevelsDownMakesTheLevelsAboveAndKeepsTheirOtherFields(?array $attributes, \Closure $write, mixed $answer, array $left): void
+    {
+        $session = $this->session(null === $attributes ? '' : $this->liveId($attributes));
+
+        self::assertSame($answer, $write($session));
+
+        self::assertSame($left, $this->storedAttributes($session->getId()));
+        self::assertSame($left['a'], $session->get('a'));
+        self::assertSame([], $this->locks($session->getId()));
+    }
+
+    /**
+     * getLocked() holds a value four levels down that is not there yet, and
+     * release() gives it back without writing anything.
+     */
+    public function testGetLockedAndReleaseFourLevelsDownFromNothing(): void
+    {
+        $session = $this->session();
+
+        self::assertNull($session->getLocked(self::DEEP));
+        $id = $session->getId();
+        self::assertSame([$this->lockKey($id, self::DEEP)], $this->locks($id));
+
+        $session->release(self::DEEP);
+
+        self::assertSame([], $this->locks($id));
+        self::assertNull($this->document($id), 'nothing written');
+    }
+
+    /**
+     * getLocked() holds a value four levels down that is not there yet:
+     * another request's write of it waits, and the update() of the holder
+     * makes the levels above it and gives the lock back.
+     */
+    public function testGetLockedFourLevelsDownFromNothingHoldsTheValueUntilItsWrite(): void
+    {
+        $id = $this->liveId();
+        $session = $this->session($id);
+
+        self::assertNull($session->getLocked(self::DEEP));
+
+        try {
+            // waits 200 ms at most
+            $this->session($id, $this->store(lockTtlMs: 100))->update(self::DEEP, static fn (): string => 'other');
+            self::fail('written while the value was held');
+        } catch (LockException) {
+        }
+
+        self::assertSame('first', $session->update(self::DEEP, static fn (mixed $d): string => null === $d ? 'first' : 'not stored'));
+        self::assertSame([], $this->locks($id));
+        self::assertSame(['seed' => 'value', 'a' => ['b' => ['c' => ['d' => 'first']]]], $this->storedAttributes($id));
+    }
+
+    /**
+     * getLocked() holds a stored value four levels down: another request's
+     * write of it waits, and the update() of the holder writes it, gives the
+     * lock back and keeps the map's other fields.
+     */
+    public function testGetLockedFourLevelsDownHoldsTheValueUntilItsWrite(): void
+    {
+        $id = $this->liveId(['a' => ['b' => ['c' => ['d' => 1, 'e' => 'kept'], 'f' => 'kept'], 'g' => 'kept']]);
+        $session = $this->session($id);
+
+        self::assertSame(1, $session->getLocked(self::DEEP));
+        self::assertSame([$this->lockKey($id, self::DEEP)], $this->locks($id));
+
+        try {
+            // waits 200 ms at most
+            $this->session($id, $this->store(lockTtlMs: 100))->update(self::DEEP, static fn (): int => 9);
+            self::fail('written while the value was held');
+        } catch (LockException) {
+        }
+
+        self::assertSame(2, $session->update(self::DEEP, static fn (mixed $d): mixed => \is_int($d) ? $d + 1 : 'not stored'));
+        self::assertSame([], $this->locks($id));
+        self::assertSame(['a' => ['b' => ['c' => ['d' => 2, 'e' => 'kept'], 'f' => 'kept'], 'g' => 'kept']], $this->storedAttributes($id));
+    }
+
+    /**
+     * Two fields of one map four levels down are locked apart: a request
+     * holding one holds up no write of the other, and every write of its
+     * own until it gives it back.
+     */
+    public function testTwoFieldsOfADeepMapAreLockedApart(): void
+    {
+        $city = ['checkout', 'shipping', 'address', 'city'];
+        $zip = ['checkout', 'shipping', 'address', 'zip'];
+        $id = $this->liveId(['checkout' => ['shipping' => ['address' => ['city' => 'Vienna', 'zip' => '1010']]]]);
+        $holder = $this->session($id);
+        // waits 200 ms at most
+        $other = $this->session($id, $this->store(lockTtlMs: 100));
+
+        self::assertSame('Vienna', $holder->getLocked($city));
+        self::assertSame('8010', $other->update($zip, static fn (): string => '8010'));
+
+        try {
+            $other->update($city, static fn (): string => 'Graz');
+            self::fail('written while the field was held');
+        } catch (LockException) {
+        }
+
+        $holder->release($city);
+
+        self::assertSame('Graz', $other->update($city, static fn (): string => 'Graz'));
+        self::assertSame(['checkout' => ['shipping' => ['address' => ['city' => 'Graz', 'zip' => '8010']]]], $this->storedAttributes($id));
+    }
+
+    /**
+     * While update() changes one field of a map four levels down, another
+     * request's update() of a second field goes through at once, and its
+     * update() of the same field waits.
+     */
+    public function testAnUpdateOfADeepFieldHoldsUpThatFieldOnly(): void
+    {
+        $city = ['checkout', 'shipping', 'address', 'city'];
+        $zip = ['checkout', 'shipping', 'address', 'zip'];
+        $id = $this->liveId(['checkout' => ['shipping' => ['address' => ['city' => 'Vienna', 'zip' => '1010']]]]);
+        // waits 200 ms at most
+        $other = $this->session($id, $this->store(lockTtlMs: 100));
+        $meanwhile = [];
+
+        $this->session($id)->update($city, static function () use ($other, $city, $zip, &$meanwhile): string {
+            $meanwhile['zip'] = $other->update($zip, static fn (): string => '8010');
+
+            try {
+                $other->update($city, static fn (): string => 'Linz');
+                $meanwhile['city'] = 'written';
+            } catch (LockException) {
+                $meanwhile['city'] = 'waited';
+            }
+
+            return 'Graz';
+        });
+
+        self::assertSame(['zip' => '8010', 'city' => 'waited'], $meanwhile);
+        self::assertSame([], $this->locks($id));
+        self::assertSame(['checkout' => ['shipping' => ['address' => ['city' => 'Graz', 'zip' => '8010']]]], $this->storedAttributes($id));
+    }
+
+    /**
+     * A value a path cannot go through, and each write by path through it.
+     *
+     * @return iterable<string, array{array<string, mixed>, list<string>, \Closure(RealtimeSession): mixed}>
+     */
+    public static function conflicts(): iterable
+    {
+        $cases = [
+            'below a scalar' => [['flag' => true], ['flag', 'x'], ['_sf2_attributes', 'flag']],
+            'into a list by an index' => [['rows' => [['n' => 1], ['n' => 2]]], ['rows', '1', 'n'], ['_sf2_attributes', 'rows']],
+        ];
+
+        foreach ($cases as $case => [$attributes, $path, $inTheWay]) {
+            yield $case.', by update' => [$attributes, $inTheWay, static fn (RealtimeSession $session): mixed => $session->update($path, static fn (): int => 5)];
+            yield $case.', by increment' => [$attributes, $inTheWay, static fn (RealtimeSession $session): mixed => $session->increment($path)];
+            yield $case.', by append' => [$attributes, $inTheWay, static function (RealtimeSession $session) use ($path): mixed {
+                $session->append($path, 'x');
+
+                return null;
+            }];
+        }
+    }
+
+    /**
+     * A path through a value that is no map: the write throws, names the
+     * value in the way, changes nothing and leaves no lock behind.
+     *
+     * @param array<string, mixed>             $attributes
+     * @param list<string>                     $inTheWay
+     * @param \Closure(RealtimeSession): mixed $write
+     */
+    #[DataProvider('conflicts')]
+    public function testAPathThroughAValueThatIsNoMapChangesNothing(array $attributes, array $inTheWay, \Closure $write): void
+    {
+        $id = $this->liveId($attributes);
+        $before = $this->document($id);
+        $session = $this->session($id);
+
+        try {
+            $write($session);
+            self::fail('written through a value that is no map');
+        } catch (PathConflictException $e) {
+            self::assertSame($inTheWay, $e->path);
+        }
+
+        self::assertSame($before, $this->document($id));
+        self::assertSame([], $this->locks($id));
+        self::assertSame($attributes, $session->all());
+    }
+
+    /**
+     * Each write by path, with the most keys it takes: a path to a number
+     * has 126, one to a list 125, the list being a level of its own.
+     *
+     * @return iterable<string, array{string, int, mixed, mixed}>
+     */
+    public static function deepestWrites(): iterable
+    {
+        yield 'update of a number' => ['update', 126, 1, 1];
+        yield 'increment' => ['increment', 126, 1, 1];
+        yield 'append to a list' => ['append', 125, null, ['x']];
+    }
+
+    /**
+     * The deepest write nests 127 levels with the attribute bag's own, all
+     * a document holds; with one key more the write throws, writes nothing
+     * and leaves no lock behind.
+     */
+    #[DataProvider('deepestWrites')]
+    public function testAWriteNestsAsDeepAsADocumentHoldsAndNoDeeper(string $way, int $keys, mixed $answer, mixed $stored): void
+    {
+        $id = $this->liveId();
+        $session = $this->session($id);
+        $path = array_map(static fn (int $level): string => 'k'.$level, range(1, $keys));
+
+        self::assertSame($answer, self::writeBy($session, $way, $path));
+        self::assertSame($stored, $this->store()->get($id, ['_sf2_attributes', ...$path]));
+        $before = $this->document($id);
+        // beside the value just written, not through it
+        $deeper = [...\array_slice($path, 0, -1), 'beside', 'below'];
+
+        try {
+            self::writeBy($session, $way, $deeper);
+            self::fail('written deeper than a document nests');
+        } catch (\InvalidArgumentException $e) {
+            self::assertSame('The write would nest 128 levels deep; a document holds 127.', $e->getMessage());
+        }
+
+        self::assertSame($before, $this->document($id));
+        self::assertSame([], $this->locks($id));
     }
 
     public function testAnEmptyPathIsRefused(): void
@@ -261,5 +558,98 @@ final class RealtimeSessionTest extends SessionTestCase
     {
         self::assertFalse($this->session($this->liveId())->isEnded());
         self::assertFalse($this->session()->isEnded());
+    }
+
+    /**
+     * The lines of the first PHP block below the README's heading: each
+     * statement, one per line, with the comment that ends it or stands on
+     * the line after it.
+     *
+     * @return list<array{statement: string, comment: string|null}>
+     */
+    private static function readmeExample(string $heading): array
+    {
+        $readme = str_replace("\r\n", "\n", (string) file_get_contents(\dirname(__DIR__).'/README.md'));
+        $found = preg_match('/^'.preg_quote($heading, '/').'\n.*?^```php\n(.*?)^```$/ms', $readme, $match);
+        self::assertSame(1, $found, 'the README has the section and its code');
+        $lines = [];
+
+        foreach (explode("\n", $match[1]) as $line) {
+            $line = trim($line);
+
+            if ('' === $line) {
+                continue;
+            }
+
+            if (str_starts_with($line, '// ')) {
+                self::assertNotSame([], $lines, 'a comment follows a statement');
+                self::assertNull($lines[\count($lines) - 1]['comment']);
+                $lines[\count($lines) - 1]['comment'] = substr($line, 3);
+
+                continue;
+            }
+
+            if (1 !== preg_match('/^(.+;)(?:\s+\/\/ (.+))?$/', $line, $parts)) {
+                self::fail('One statement a line: '.$line);
+            }
+
+            $lines[] = ['statement' => $parts[1], 'comment' => $parts[2] ?? null];
+        }
+
+        return $lines;
+    }
+
+    /**
+     * Runs each statement in turn with $session in scope, as the README
+     * writes them, and answers what each one answered.
+     *
+     * @param list<string> $statements
+     *
+     * @return list<mixed>
+     */
+    private static function runAsWritten(RealtimeSession $session, array $statements): array
+    {
+        $answers = [];
+
+        foreach ($statements as $statement) {
+            // the statement as an expression, so its answer can be kept
+            $answers[] = eval('return '.substr($statement, 0, -1).';');
+        }
+
+        return $answers;
+    }
+
+    /**
+     * Writes 1 or the entry "x" at the path, the way named.
+     *
+     * @param list<string> $path
+     */
+    private static function writeBy(RealtimeSession $session, string $way, array $path): mixed
+    {
+        if ('append' === $way) {
+            $session->append($path, 'x');
+
+            return null;
+        }
+
+        return 'update' === $way ? $session->update($path, static fn (): int => 1) : $session->increment($path);
+    }
+
+    /**
+     * The locks held on the id's values.
+     *
+     * @return list<string>
+     */
+    private function locks(string $id): array
+    {
+        return array_values(array_filter($this->keysOf($id), static fn (string $key): bool => str_contains($key, ':lock:')));
+    }
+
+    /**
+     * @param list<string> $path
+     */
+    private function lockKey(string $id, array $path): string
+    {
+        return $this->documentKey($id).':lock:'.json_encode(['_sf2_attributes', ...$path], \JSON_THROW_ON_ERROR);
     }
 }

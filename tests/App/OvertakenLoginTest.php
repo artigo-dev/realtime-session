@@ -24,7 +24,7 @@ final class OvertakenLoginTest extends AppTestCase
 {
     private const RETRIED = 'The session id could not be changed in time; it is changed once more, to another id.';
 
-    private const DROPPED = 'The session id could not be changed, so what this request writes to the session from now on is not stored.';
+    private const DROPPED = 'The session id could not be changed, so what this request writes to the session from now on is not stored, but flash messages on the session it arrived with.';
 
     /**
      * How many second steps of an id change the login sent.

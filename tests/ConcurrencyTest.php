@@ -69,6 +69,39 @@ final class ConcurrencyTest extends SessionTestCase
         self::assertSame(180, $this->storedAttributes($id)['counter'] ?? null);
     }
 
+    /**
+     * Two requests at once, each changing its own field of one map four
+     * levels down, again and again: every change of both is kept, and the
+     * map's other field too.
+     */
+    public function testChangingDifferentFieldsOfADeepMapLosesNothing(): void
+    {
+        $id = $this->liveId(['checkout' => ['shipping' => ['address' => ['city' => 'Vienna']]]]);
+        $first = $this->request('deep', $id, 'a', '100');
+        $second = $this->request('deep', $id, 'b', '100');
+        $this->go($id);
+
+        self::assertSame(['updated' => 100], $first->result());
+        self::assertSame(['updated' => 100], $second->result());
+        self::assertSame(['a' => 100, 'b' => 100, 'city' => 'Vienna'], $this->address($id));
+    }
+
+    /**
+     * Two requests at once, each adding to the same field four levels down
+     * with update() many times: they take turns, and no addition is lost.
+     */
+    public function testUpdatingTheSameDeepFieldLosesNoIncrement(): void
+    {
+        $id = $this->liveId(['checkout' => ['shipping' => ['address' => ['city' => 'Vienna']]]]);
+        $first = $this->request('deep', $id, 'visits', '100');
+        $second = $this->request('deep', $id, 'visits', '100');
+        $this->go($id);
+
+        self::assertSame(['updated' => 100], $first->result());
+        self::assertSame(['updated' => 100], $second->result());
+        self::assertSame(['city' => 'Vienna', 'visits' => 200], $this->address($id));
+    }
+
     public function testGetLockedHoldsUpUpdateUntilRelease(): void
     {
         $id = $this->liveId(['counter' => 1]);
@@ -118,6 +151,27 @@ final class ConcurrencyTest extends SessionTestCase
         self::assertLessThan($result['endsAt'], $doneAt, 'not until the end of the holding request');
         self::assertSame('held', $seen, 'the update reads what the holder wrote');
         self::assertSame('updated', $this->storedAttributes($id)['counter'] ?? null);
+    }
+
+    /**
+     * The map at checkout.shipping.address as stored, its fields by name:
+     * two requests add them in either order.
+     *
+     * @return array<array-key, mixed>|null
+     */
+    private function address(string $id): ?array
+    {
+        $checkout = $this->storedAttributes($id)['checkout'] ?? null;
+        $shipping = \is_array($checkout) ? $checkout['shipping'] ?? null : null;
+        $address = \is_array($shipping) ? $shipping['address'] ?? null : null;
+
+        if (!\is_array($address)) {
+            return null;
+        }
+
+        ksort($address);
+
+        return $address;
     }
 
     /**

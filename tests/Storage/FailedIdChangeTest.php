@@ -37,8 +37,9 @@ use Symfony\Component\HttpKernel\HttpKernelInterface;
  * A login whose id change fails, as the storage takes it: a change another
  * request undid because it was too slow is tried once more, to another new
  * id, and no other failure is; once the change failed for good, the request
- * writes nothing more, so the token the firewall stores at the response
- * never signs in the id that did not change.
+ * stores nothing more but flash messages, so the token the firewall stores
+ * at the response never signs in the id that did not change, and a message
+ * about the failure reaches the next page.
  */
 final class FailedIdChangeTest extends SessionTestCase
 {
@@ -50,7 +51,13 @@ final class FailedIdChangeTest extends SessionTestCase
     /**
      * What the storage logs at the first write it drops.
      */
-    private const DROPPED = 'The session id could not be changed, so what this request writes to the session from now on is not stored.';
+    private const DROPPED = 'The session id could not be changed, so what this request writes to the session from now on is not stored, but flash messages on the session it arrived with.';
+
+    /**
+     * What the storage logs for a flash write the store failed at in a
+     * read-only request, the operation in place of %s.
+     */
+    private const FLASH_FAILED = 'The session store failed at a flash message after the session id could not be changed; the %s was not finished: ';
 
     private const RETRIED = 'The session id could not be changed in time; it is changed once more, to another id.';
 
@@ -91,9 +98,9 @@ final class FailedIdChangeTest extends SessionTestCase
     /**
      * Overtaken at its second try too, the login throws, and is not tried a
      * third time. The request stays on its id and reads it, and every write
-     * after it is dropped; the warning is logged once.
+     * after it but a flash message is dropped; the warning is logged once.
      */
-    public function testALoginOvertakenTwiceThrowsAndTheRequestWritesNothingMore(): void
+    public function testALoginOvertakenTwiceThrowsAndTheRequestStoresNothingMoreButFlashes(): void
     {
         $id = $this->liveId(['cart' => ['sku-1' => 2]]);
         $spy = $this->overtaking($id, \PHP_INT_MAX);
@@ -118,14 +125,15 @@ final class FailedIdChangeTest extends SessionTestCase
         self::assertSame(['sku-1' => 2], $session->get('cart'));
 
         $session->set('_security_main', 'token');
-        $session->getFlashBag()->add('notice', 'Welcome.');
+        $session->getFlashBag()->add('notice', 'Sign in again.');
+        $session->set('cart', 'changed');
         $calls = \count($store->calls);
         $session->save();
 
         self::assertSame(['cart' => ['sku-1' => 2]], $this->storedAttributes($id));
-        self::assertNull($this->document($id)['_symfony_flashes'] ?? null);
+        self::assertSame(['notice' => ['Sign in again.']], $this->document($id)['_symfony_flashes'] ?? null);
         self::assertSame([self::DROPPED], $logger->messages('warning'), 'logged once');
-        self::assertSame(['The session id could not be changed in this request; the add was dropped.'], $logger->messages('debug'));
+        self::assertSame(['The session id could not be changed in this request; the set was dropped.'], $logger->messages('debug'));
         self::assertNull($this->mark($id));
         self::assertSame(['releaseAll'], \array_slice($store->calls, $calls), 'save() gives the locks back and renews nothing');
         self::assertNull($session->getStorage()->getSavedStatus());
@@ -218,6 +226,42 @@ final class FailedIdChangeTest extends SessionTestCase
     }
 
     /**
+     * A flash message of a login whose session is kept aside is dropped as
+     * every write is, and told as one: the session is not on its id until a
+     * later request puts it back.
+     */
+    public function testAFlashOfALoginKeptAsideIsDropped(): void
+    {
+        $id = $this->liveId(['cart' => ['sku-1' => 2]]);
+        $spy = Connection::connect(new SpyRedis());
+        self::lose($spy, 'arrive', 'shut', 'restore');
+        $logger = new TestLogger();
+        $session = $this->sessionOn($this->storeOn($spy), $id, $logger);
+        $session->start();
+
+        try {
+            $session->migrate(true);
+            self::fail('the login went through');
+        } catch (StoreException) {
+        }
+
+        $spy->before = null;
+        self::assertTrue($session->isReadOnly());
+        $session->getFlashBag()->add('notice', 'Sign in again.');
+
+        self::assertSame([self::DROPPED], $logger->messages('warning'), 'the message is refused as a write');
+        self::assertSame([], $session->getFlashBag()->all(), 'nothing to take while the session is aside');
+        self::assertTrue($this->exists($this->documentKey($id).':moving'), 'the session is aside');
+
+        $session->save();
+
+        self::assertNull($session->getStorage()->getSavedStatus());
+        $this->age($id);
+        self::assertSame([], $this->session($id)->getFlashBag()->peekAll(), 'back, without the message');
+        self::assertSame(['cart' => ['sku-1' => 2]], $this->storedAttributes($id));
+    }
+
+    /**
      * The first step of the change went unanswered each time it was asked,
      * so the session never moved: the request still reads it, and the
      * token written after is not stored on it.
@@ -253,9 +297,9 @@ final class FailedIdChangeTest extends SessionTestCase
     }
 
     /**
-     * Each write, and what it answers in a request whose login failed: a
-     * removal answers what it leaves, update() hands its closure the stored
-     * value, getLocked() reads it.
+     * Each write of an attribute, and what it answers in a request whose
+     * login failed: a removal answers what it leaves, update() hands its
+     * closure the stored value, getLocked() reads it.
      *
      * @return iterable<string, array{\Closure(RealtimeSession): mixed, mixed}>
      */
@@ -286,30 +330,13 @@ final class FailedIdChangeTest extends SessionTestCase
         }, null];
         yield 'update' => [static fn (RealtimeSession $session): mixed => $session->update('cart', static fn (mixed $cart): array => ['seen' => $cart]), ['seen' => ['sku-1' => 2]]];
         yield 'getLocked' => [static fn (RealtimeSession $session): mixed => $session->getLocked('cart'), ['sku-1' => 2]];
-        yield 'flash add' => [static function (RealtimeSession $session): mixed {
-            $session->getFlashBag()->add('notice', 'changed');
-
-            return null;
-        }, null];
-        yield 'flash set' => [static function (RealtimeSession $session): mixed {
-            $session->getFlashBag()->set('notice', ['changed']);
-
-            return null;
-        }, null];
-        yield 'flash setAll' => [static function (RealtimeSession $session): mixed {
-            $session->getFlashBag()->setAll(['notice' => ['changed']]);
-
-            return null;
-        }, null];
-        yield 'flash get' => [static fn (RealtimeSession $session): mixed => $session->getFlashBag()->get('notice'), ['kept']];
-        yield 'flash all' => [static fn (RealtimeSession $session): mixed => $session->getFlashBag()->all(), ['notice' => ['kept']]];
     }
 
     /**
      * @param \Closure(RealtimeSession): mixed $write
      */
     #[DataProvider('writes')]
-    public function testEveryWriteOfARequestWhoseLoginFailedIsDroppedAndReadsAnswer(\Closure $write, mixed $answer): void
+    public function testEveryWriteOfAnAttributeInARequestWhoseLoginFailedIsDroppedAndReadsAnswer(\Closure $write, mixed $answer): void
     {
         $id = $this->liveId(['cart' => ['sku-1' => 2]]);
         $this->session($id)->getFlashBag()->add('notice', 'kept');
@@ -329,6 +356,315 @@ final class FailedIdChangeTest extends SessionTestCase
 
         self::assertSame($before, $this->values($id));
         self::assertNull($session->getStorage()->getSavedStatus());
+    }
+
+    /**
+     * Each write of the flash bag in a request whose login failed, the
+     * messages it leaves on the id, and what it answers.
+     *
+     * @return iterable<string, array{\Closure(RealtimeSession): mixed, array<mixed>, mixed}>
+     */
+    public static function flashWrites(): iterable
+    {
+        yield 'add' => [static function (RealtimeSession $session): mixed {
+            $session->getFlashBag()->add('notice', 'Sign in again.');
+
+            return null;
+        }, ['notice' => ['kept', 'Sign in again.']], null];
+        yield 'set' => [static function (RealtimeSession $session): mixed {
+            $session->getFlashBag()->set('notice', ['Sign in again.']);
+
+            return null;
+        }, ['notice' => ['Sign in again.']], null];
+        yield 'setAll' => [static function (RealtimeSession $session): mixed {
+            $session->getFlashBag()->setAll(['error' => ['Sign in again.']]);
+
+            return null;
+        }, ['error' => ['Sign in again.']], null];
+        yield 'get' => [static fn (RealtimeSession $session): mixed => $session->getFlashBag()->get('notice'), [], ['kept']];
+        yield 'all' => [static fn (RealtimeSession $session): mixed => $session->getFlashBag()->all(), [], ['notice' => ['kept']]];
+    }
+
+    /**
+     * A flash message is stored on the id the session stays on, and a read
+     * of the messages takes them, as in any request: the next page shows
+     * what this one left, while every other write stays dropped.
+     *
+     * @param \Closure(RealtimeSession): mixed $write
+     * @param array<mixed>                     $flashes
+     */
+    #[DataProvider('flashWrites')]
+    public function testTheFlashBagOfARequestWhoseLoginFailedWorksOnItsId(\Closure $write, array $flashes, mixed $answer): void
+    {
+        $id = $this->liveId(['cart' => ['sku-1' => 2]]);
+        $this->session($id)->getFlashBag()->add('notice', 'kept');
+        $logger = new TestLogger();
+        $session = $this->failedLogin($id, $logger);
+
+        self::assertSame($answer, $write($session));
+
+        // before another request reads the id
+        self::assertSame([$this->documentKey($id)], $this->keysOf($id), 'no lock, no mark');
+        self::assertSame($flashes, $this->session($id)->getFlashBag()->peekAll(), 'as another request reads them');
+        self::assertSame($flashes, $session->getFlashBag()->peekAll());
+        self::assertSame([], $logger->messages('warning'), 'a message stored is no refused write');
+
+        $session->set('_security_main', 'token');
+        $session->save();
+
+        self::assertSame(['cart' => ['sku-1' => 2]], $this->storedAttributes($id), 'the token is not stored');
+        self::assertSame([self::DROPPED], $logger->messages('warning'));
+        self::assertNull($session->getStorage()->getSavedStatus());
+
+        // the next request on the id takes the messages
+        self::assertSame($flashes, $this->session($id)->getFlashBag()->all());
+        self::assertSame([], $this->session($id)->getFlashBag()->peekAll());
+    }
+
+    /**
+     * A request that came without a cookie, wrote, and failed at its login:
+     * its id was issued in the request and no browser holds it, so a flash
+     * message is not stored there.
+     */
+    public function testAFlashOfACookielessRequestWhoseLoginFailedIsDropped(): void
+    {
+        $spy = Connection::connect(new SpyRedis());
+        $logger = new TestLogger();
+        $session = $this->sessionOn($this->storeOn($spy), '', $logger);
+        $session->set('cart', ['sku-1' => 2]);
+        $id = $session->getId();
+        self::assertSame(['cart' => ['sku-1' => 2]], $this->storedAttributes($id));
+        self::lose($spy, 'leave');
+
+        try {
+            $session->migrate(true);
+            self::fail('the login went through');
+        } catch (StoreException) {
+        }
+
+        $spy->before = null;
+        self::assertTrue($session->isReadOnly());
+        self::assertSame($id, $session->getId());
+
+        $this->assertFlashesDropped($session, $logger);
+    }
+
+    /**
+     * A copy took the request to a new id, and the login after it failed:
+     * the browser holds the id it came with, not the copy's, so a flash
+     * message is stored on neither.
+     */
+    public function testAFlashOnTheIdACopyReachedBeforeAFailedLoginIsDropped(): void
+    {
+        $id = $this->liveId(['cart' => ['sku-1' => 2]]);
+        $spy = Connection::connect(new SpyRedis());
+        $logger = new TestLogger();
+        $session = $this->sessionOn($this->storeOn($spy), $id, $logger);
+        $session->start();
+        self::assertTrue($session->migrate());
+        $copy = $session->getId();
+        self::assertNotSame($id, $copy);
+        self::lose($spy, 'leave');
+
+        try {
+            $session->migrate(true);
+            self::fail('the login went through');
+        } catch (StoreException) {
+        }
+
+        $spy->before = null;
+        self::assertTrue($session->isReadOnly());
+        self::assertSame($copy, $session->getId());
+
+        $this->assertFlashesDropped($session, $logger);
+    }
+
+    /**
+     * A logout and a login in one request, the login failing: the logout
+     * ended the id the browser came with and put the request on a fresh one,
+     * which no browser holds, so a flash message is stored on neither.
+     */
+    public function testAFlashAfterALogoutAndAFailedLoginInOneRequestIsDropped(): void
+    {
+        $id = $this->liveId(['cart' => ['sku-1' => 2]]);
+        $spy = Connection::connect(new SpyRedis());
+        $logger = new TestLogger();
+        $session = $this->sessionOn($this->storeOn($spy), $id, $logger);
+        $session->start();
+        self::assertTrue($session->invalidate());
+        $session->set('cart', ['sku-2' => 1]);
+        $fresh = $session->getId();
+        self::assertSame(['cart' => ['sku-2' => 1]], $this->storedAttributes($fresh));
+        self::lose($spy, 'leave');
+
+        try {
+            $session->migrate(true);
+            self::fail('the login went through');
+        } catch (StoreException) {
+        }
+
+        $spy->before = null;
+        self::assertTrue($session->isReadOnly());
+        self::assertSame($fresh, $session->getId());
+
+        $this->assertFlashesDropped($session, $logger);
+    }
+
+    /**
+     * A request without a cookie whose first write failed, and its login
+     * after: the issued id has no document, and a flash message creates
+     * none.
+     */
+    public function testAFlashOnAnIdWhoseFirstWriteFailedIsDropped(): void
+    {
+        $spy = Connection::connect(new SpyRedis());
+        $logger = new TestLogger();
+        $session = $this->sessionOn($this->storeOn($spy), '', $logger);
+        self::lose($spy, 'set', 'leave');
+
+        try {
+            $session->set('cart', ['sku-1' => 2]);
+            self::fail('the write went through');
+        } catch (StoreException) {
+        }
+
+        try {
+            $session->migrate(true);
+            self::fail('the login went through');
+        } catch (StoreException) {
+        }
+
+        $spy->before = null;
+        self::assertTrue($session->isReadOnly());
+        self::assertSame([], $this->snapshot());
+
+        $this->assertFlashesDropped($session, $logger);
+    }
+
+    /**
+     * A cookie whose id the store has no session for, and a login that
+     * failed before the session started: a flash message creates no
+     * document under that id, which the store never issued.
+     */
+    public function testAFlashOnAnUnknownIdWhoseLoginFailedIsDropped(): void
+    {
+        $id = self::unusedId();
+        $spy = Connection::connect(new SpyRedis());
+        $logger = new TestLogger();
+        $session = $this->sessionOn($this->storeOn($spy), $id, $logger);
+        self::lose($spy, 'touch');
+
+        try {
+            $session->migrate(true);
+            self::fail('the login went through');
+        } catch (StoreException) {
+        }
+
+        $spy->before = null;
+        self::assertTrue($session->isReadOnly());
+        self::assertSame($id, $session->getId());
+
+        $this->assertFlashesDropped($session, $logger);
+        self::assertSame([], $this->snapshot());
+    }
+
+    /**
+     * The id a read-only request is handed after save() is another session,
+     * not the one it arrived with: a flash is not stored there.
+     */
+    public function testAFlashOnAnotherIdHandedInAfterTheLoginFailedIsDropped(): void
+    {
+        $id = $this->liveId(['cart' => ['sku-1' => 2]]);
+        $other = $this->liveId(['cart' => ['sku-9' => 1]]);
+        $logger = new TestLogger();
+        $session = $this->failedLogin($id, $logger);
+        $session->save();
+        $session->setId($other);
+        $session->start();
+
+        self::assertTrue($session->isReadOnly());
+        self::assertSame($other, $session->getId());
+
+        $this->assertFlashesDropped($session, $logger);
+    }
+
+    /**
+     * Each flash write, the step of the store it fails at, and its name in
+     * the log.
+     *
+     * @return iterable<string, array{string, string, \Closure(RealtimeSession): void}>
+     */
+    public static function failingFlashWrites(): iterable
+    {
+        yield 'add' => ['append', 'add', static function (RealtimeSession $session): void {
+            $session->getFlashBag()->add('notice', 'Sign in again.');
+        }];
+        yield 'set' => ['set', 'set', static function (RealtimeSession $session): void {
+            $session->getFlashBag()->set('notice', ['Sign in again.']);
+        }];
+        yield 'setAll at the lock' => ['lock', 'setAll', static function (RealtimeSession $session): void {
+            $session->getFlashBag()->setAll(['notice' => ['Sign in again.']]);
+        }];
+        yield 'setAll at the removal' => ['remove', 'setAll', static function (RealtimeSession $session): void {
+            $session->getFlashBag()->setAll(['notice' => ['Sign in again.']]);
+        }];
+    }
+
+    /**
+     * A flash message the store fails at, while Redis cannot be reached say,
+     * in a request whose login failed: the write is dropped and logged
+     * without the id, and nothing is thrown, so the response about the
+     * failed login still goes out. The lock of a setAll() is given back.
+     *
+     * @param \Closure(RealtimeSession): void $write
+     */
+    #[DataProvider('failingFlashWrites')]
+    public function testAFlashWriteTheStoreFailsAtAfterAFailedLoginIsDroppedAndLogged(string $step, string $operation, \Closure $write): void
+    {
+        $id = $this->liveId(['cart' => ['sku-1' => 2]]);
+        $this->session($id)->getFlashBag()->add('notice', 'kept');
+        $before = $this->values($id);
+        $spy = Connection::connect(new SpyRedis());
+        $logger = new TestLogger();
+        $session = $this->failedLogin($id, $logger, $spy);
+        self::lose($spy, $step);
+
+        try {
+            $write($session);
+        } catch (\Throwable $e) {
+            self::fail('the flash write threw: '.$e->getMessage());
+        } finally {
+            $spy->before = null;
+        }
+
+        $warnings = $logger->messages('warning');
+        self::assertCount(1, $warnings);
+        self::assertStringStartsWith(\sprintf(self::FLASH_FAILED, $operation), $warnings[0]);
+        self::assertStringContainsString('read error on connection', $warnings[0]);
+        self::assertStringNotContainsString($id, json_encode($logger->records, \JSON_THROW_ON_ERROR));
+        self::assertSame($before, $this->values($id));
+        self::assertSame([$this->documentKey($id)], $this->keysOf($id), 'no lock, no mark');
+    }
+
+    /**
+     * The storage's clear(), which invalidate() runs before it changes the
+     * id, in a request whose login failed: the attributes stay, as every
+     * write of them is dropped, and the flash messages are taken, as their
+     * read is.
+     */
+    public function testAClearOfTheStorageInARequestWhoseLoginFailedTakesTheFlashesAndKeepsTheAttributes(): void
+    {
+        $id = $this->liveId(['cart' => ['sku-1' => 2]]);
+        $this->session($id)->getFlashBag()->add('notice', 'kept');
+        $logger = new TestLogger();
+        $session = $this->failedLogin($id, $logger);
+
+        $session->getStorage()->clear();
+
+        self::assertSame(['cart' => ['sku-1' => 2]], $this->storedAttributes($id));
+        self::assertSame([], $this->session($id)->getFlashBag()->peekAll());
+        self::assertSame([self::DROPPED], $logger->messages('warning'));
+        self::assertSame(['sku-1' => 2], $session->get('cart'));
     }
 
     /**
@@ -386,6 +722,29 @@ final class FailedIdChangeTest extends SessionTestCase
         self::assertSame(RedisJsonSessionStore::NO_SUCCESSOR, $this->mark($id));
         $session->getFlashBag()->add('notice', 'You are signed out.');
         self::assertSame(['notice' => ['You are signed out.']], $this->document($session->getId())['_symfony_flashes'] ?? null);
+    }
+
+    /**
+     * A flash message between the storage's clear() and an id change, in a
+     * request whose login failed: the clear's removal of the attributes was
+     * dropped, so the id change ends the session as a logout does, and
+     * moves none of them to a new id.
+     */
+    public function testAFlashBetweenAClearAndAnIdChangeOfARequestWhoseLoginFailedLeavesTheChangeAnEnd(): void
+    {
+        $id = $this->liveId(['_security_main' => 'earlier-token']);
+        $session = $this->failedLogin($id);
+
+        $session->getStorage()->clear();
+        $session->getFlashBag()->add('notice', 'You are signed out.');
+        self::assertSame(['earlier-token'], array_values($this->storedAttributes($id) ?? []), 'the clear was dropped');
+        self::assertTrue($session->migrate(true));
+
+        self::assertFalse($session->isReadOnly());
+        self::assertNotSame($id, $session->getId());
+        self::assertNull($this->document($id));
+        self::assertSame(RedisJsonSessionStore::NO_SUCCESSOR, $this->mark($id));
+        self::assertNull($this->document($session->getId()), 'nothing moved to the new id');
     }
 
     /**
@@ -484,9 +843,9 @@ final class FailedIdChangeTest extends SessionTestCase
      * A session on the id whose login failed: the first step of its id
      * change went unanswered, and the client answers again afterwards.
      */
-    private function failedLogin(string $id, ?TestLogger $logger = null): RealtimeSession
+    private function failedLogin(string $id, ?TestLogger $logger = null, ?SpyRedis $spy = null): RealtimeSession
     {
-        $spy = Connection::connect(new SpyRedis());
+        $spy ??= Connection::connect(new SpyRedis());
         $session = $this->sessionOn($this->storeOn($spy), $id, $logger);
         $session->start();
         self::lose($spy, 'leave');
@@ -592,6 +951,54 @@ final class FailedIdChangeTest extends SessionTestCase
         $storage->setId($id);
 
         return new RealtimeSession($storage);
+    }
+
+    /**
+     * Adds, sets and replaces flash messages in a read-only request that is
+     * not on the session the browser came with: each is dropped and told as
+     * a refused write, and no key under the test's prefix changes or appears.
+     */
+    private function assertFlashesDropped(RealtimeSession $session, TestLogger $logger): void
+    {
+        $before = $this->snapshot();
+        $flashes = $session->getFlashBag();
+        $flashes->add('notice', 'Sign in again.');
+        $flashes->set('error', ['Sign in again.']);
+        $flashes->setAll(['error' => ['Sign in again.']]);
+        $session->save();
+
+        self::assertSame($before, $this->snapshot(), 'no key changed or appeared');
+        self::assertSame([self::DROPPED], $logger->messages('warning'));
+        self::assertSame([], $flashes->peekAll());
+        self::assertNull($session->getStorage()->getSavedStatus());
+    }
+
+    /**
+     * Every key under the test's prefix, with its value as DUMP serializes
+     * it.
+     *
+     * @return array<string, string>
+     */
+    private function snapshot(): array
+    {
+        $keys = [];
+        $cursor = null;
+
+        do {
+            $found = $this->redis->scan($cursor, $this->prefix.':*', 500);
+
+            foreach (\is_array($found) ? $found : [] as $key) {
+                $dump = $this->redis->dump($key);
+
+                if (\is_string($dump)) {
+                    $keys[$key] = $dump;
+                }
+            }
+        } while ($cursor > 0);
+
+        ksort($keys);
+
+        return $keys;
     }
 
     /**
