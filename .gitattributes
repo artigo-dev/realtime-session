@@ -1,0 +1,11 @@
+* text=auto eol=lf
+
+# Dev-only configuration is not worth shipping in a release archive.
+/.gitattributes    export-ignore
+/.github           export-ignore
+/.gitignore        export-ignore
+/docs/src          export-ignore
+/tests             export-ignore
+/.php-cs-fixer.dist.php export-ignore
+/phpstan.dist.neon export-ignore
+/phpunit.dist.xml  export-ignore

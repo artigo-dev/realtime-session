@@ -1,0 +1,147 @@
+name: CI
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+
+permissions:
+    contents: read
+
+jobs:
+    tests:
+        name: "PHP ${{ matrix.php }} · Redis ${{ matrix.redis }}"
+        runs-on: ubuntu-latest
+
+        strategy:
+            fail-fast: false
+            matrix:
+                php: ['8.4', '8.5', '8.6']
+                # the floor, below which the function library refuses to
+                # load, and the newest 8
+                redis: ['8.10', '8']
+
+        services:
+            redis:
+                # the Debian images load the bundled modules, RedisJSON among them
+                image: "redis:${{ matrix.redis }}"
+                ports:
+                    - 6379:6379
+                options: >-
+                    --health-cmd "redis-cli ping"
+                    --health-interval 5s
+                    --health-timeout 3s
+                    --health-retries 10
+            # a server of the tests' own, whose memory limit and libraries
+            # they change
+            redis-admin:
+                image: "redis:${{ matrix.redis }}"
+                ports:
+                    - 6399:6379
+                options: >-
+                    --health-cmd "redis-cli ping"
+                    --health-interval 5s
+                    --health-timeout 3s
+                    --health-retries 10
+
+        steps:
+            - uses: actions/checkout@v5
+
+            - uses: shivammathur/setup-php@v2
+              with:
+                  php-version: "${{ matrix.php }}"
+                  extensions: redis
+                  coverage: none
+
+            - uses: ramsey/composer-install@v4
+
+            # a test that cannot reach Redis skips; here that is a failure. The
+            # tests of what a newer Symfony brings skip on an older one, so
+            # they are left out there
+            - run: |
+                  groups=(--exclude-group cluster)
+                  if php -r 'require "vendor/autoload.php"; exit(Symfony\Component\HttpKernel\Kernel::VERSION_ID < 80300 ? 0 : 1);'; then
+                      groups+=(--exclude-group symfony-8.3)
+                  fi
+                  vendor/bin/phpunit -c phpunit.dist.xml "${groups[@]}" --fail-on-skipped
+              env:
+                  REDIS_DSN: redis://127.0.0.1:6379
+                  REDIS_ADMIN_DSN: redis://127.0.0.1:6399
+
+    cluster:
+        name: "Redis Cluster · Redis ${{ matrix.redis }}"
+        runs-on: ubuntu-latest
+
+        # the application's tests of the group also open a single server
+        services:
+            redis:
+                image: "redis:${{ matrix.redis }}"
+                ports:
+                    - 6379:6379
+                options: >-
+                    --health-cmd "redis-cli ping"
+                    --health-interval 5s
+                    --health-timeout 3s
+                    --health-retries 10
+
+        strategy:
+            fail-fast: false
+            matrix:
+                # a cluster node starts without TLS only when told that its
+                # bus port is reachable by trusted hosts alone
+                include:
+                    - redis: '8.10'
+                      options: '--cluster-bus-port-protected-mode no'
+                    - redis: '8'
+                      options: '--cluster-bus-port-protected-mode no'
+
+        steps:
+            - uses: actions/checkout@v5
+
+            # three masters without replicas on the host's network, so the
+            # addresses the nodes announce are the ones the client reaches
+            - name: Start a cluster of three masters
+              run: |
+                  for port in 7000 7001 7002; do
+                      docker run -d --name "redis-$port" --network host "redis:${{ matrix.redis }}" \
+                          redis-server --port "$port" --cluster-enabled yes ${{ matrix.options }} \
+                          --cluster-config-file "nodes-$port.conf" --save '' --appendonly no
+                  done
+                  for port in 7000 7001 7002; do
+                      until docker exec "redis-$port" redis-cli -p "$port" ping; do sleep 1; done
+                  done
+                  docker exec redis-7000 redis-cli --cluster create \
+                      127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 --cluster-replicas 0 --cluster-yes
+                  until docker exec redis-7000 redis-cli -p 7000 cluster info | grep -q 'cluster_state:ok'; do sleep 1; done
+
+            - uses: shivammathur/setup-php@v2
+              with:
+                  php-version: '8.5'
+                  extensions: redis
+                  coverage: none
+
+            - uses: ramsey/composer-install@v4
+
+            - run: vendor/bin/phpunit -c phpunit.dist.xml --group cluster --fail-on-skipped
+              env:
+                  REDIS_DSN: redis://127.0.0.1:6379
+                  REDIS_CLUSTER_DSN: 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+
+    static:
+        name: Coding standards and static analysis
+        runs-on: ubuntu-latest
+
+        steps:
+            - uses: actions/checkout@v5
+
+            - uses: shivammathur/setup-php@v2
+              with:
+                  php-version: '8.4'
+                  extensions: redis
+                  coverage: none
+
+            - uses: ramsey/composer-install@v4
+
+            - run: vendor/bin/php-cs-fixer check --diff
+
+            - run: vendor/bin/phpstan analyse -c phpstan.dist.neon --no-progress

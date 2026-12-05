@@ -1,0 +1,10 @@
+/vendor/
+/var/
+/composer.lock
+/.php-cs-fixer.cache
+/.phpunit.cache/
+/phpunit.xml
+/phpstan.neon
+/.idea/
+/.vscode/
+/docs/src/fonts/

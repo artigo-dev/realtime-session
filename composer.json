@@ -1,0 +1,79 @@
+{
+    "name": "artigo/realtime-session",
+    "description": "A Symfony session on Redis where parallel requests work on single values independently: one RedisJSON document per session, every value read, written and locked on its own.",
+    "keywords": [
+        "session",
+        "symfony",
+        "redis",
+        "redisjson",
+        "concurrency",
+        "lock"
+    ],
+    "homepage": "https://github.com/artigo-dev/realtime-session",
+    "type": "library",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "Marcin Gil",
+            "homepage": "https://github.com/marcing"
+        }
+    ],
+    "require": {
+        "php": ">=8.4.1",
+        "ext-redis": ">=6.1",
+        "psr/container": "^1.1|^2.0",
+        "psr/log": "^1.1|^2|^3",
+        "symfony/event-dispatcher": "^8.2",
+        "symfony/http-foundation": "^8.2",
+        "symfony/http-kernel": "^8.2",
+        "symfony/service-contracts": "^2.5|^3"
+    },
+    "require-dev": {
+        "friendsofphp/php-cs-fixer": "^3.64",
+        "phpstan/phpstan": "^2.0",
+        "phpunit/phpunit": "^11.0",
+        "symfony/browser-kit": "^8.2",
+        "symfony/config": "^8.2",
+        "symfony/console": "^8.2",
+        "symfony/css-selector": "^8.2",
+        "symfony/dependency-injection": "^8.2",
+        "symfony/dom-crawler": "^8.2",
+        "symfony/framework-bundle": "^8.2",
+        "symfony/routing": "^8.2",
+        "symfony/security-bundle": "^8.2",
+        "symfony/security-core": "^8.2",
+        "symfony/security-csrf": "^8.2",
+        "symfony/security-http": "^8.2",
+        "symfony/twig-bridge": "^8.2",
+        "symfony/twig-bundle": "^8.2",
+        "symfony/web-profiler-bundle": "^8.2"
+    },
+    "conflict": {
+        "symfony/config": "<8.2",
+        "symfony/console": "<8.2",
+        "symfony/dependency-injection": "<8.2",
+        "symfony/framework-bundle": "<8.2"
+    },
+    "suggest": {
+        "symfony/console": "For the realtime-session:functions:load and :prune commands",
+        "symfony/framework-bundle": "To set the session up through RealtimeSessionBundle"
+    },
+    "autoload": {
+        "psr-4": {
+            "Artigo\\Session\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Artigo\\Session\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "extra": {
+        "branch-alias": {
+            "dev-main": "0.1.x-dev"
+        }
+    }
+}
