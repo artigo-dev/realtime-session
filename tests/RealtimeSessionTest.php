@@ -469,8 +469,11 @@ final class RealtimeSessionTest extends SessionTestCase
     public function testAPathThroughAValueThatIsNoMapChangesNothing(array $attributes, array $inTheWay, \Closure $write): void
     {
         $id = $this->liveId($attributes);
-        $before = $this->document($id);
         $session = $this->session($id);
+        // the read that starts the session marks its use, in another second
+        // than the session was made in at times
+        $session->start();
+        $before = $this->document($id);
 
         try {
             $write($session);
