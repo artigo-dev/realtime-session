@@ -11,6 +11,9 @@ declare(strict_types=1);
 
 namespace Artigo\Session\Bundle;
 
+use Artigo\Session\Bundle\Command\CreateIndexCommand;
+use Artigo\Session\Bundle\Command\DropIndexCommand;
+use Artigo\Session\Bundle\Command\IndexStatusCommand;
 use Artigo\Session\Bundle\Command\LoadFunctionsCommand;
 use Artigo\Session\Bundle\Command\PruneFunctionsCommand;
 use Artigo\Session\Bundle\DependencyInjection\RealtimeSessionPass;
@@ -19,6 +22,8 @@ use Artigo\Session\Converter\AuthenticationExceptionConverter;
 use Artigo\Session\ConverterInterface;
 use Artigo\Session\EventListener\RealtimeSessionListener;
 use Artigo\Session\RealtimeSessionFactory;
+use Artigo\Session\Search\IndexField;
+use Artigo\Session\Search\SessionIndex;
 use Artigo\Session\Storage\RealtimeSessionStorageFactory;
 use Artigo\Session\Store\RedisJsonSessionStore;
 use Artigo\Session\Store\SessionStoreInterface;
@@ -29,10 +34,14 @@ use Symfony\Component\DependencyInjection\Compiler\PassConfig;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 
+use function Symfony\Component\DependencyInjection\Loader\Configurator\inline_service;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\param;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service_closure;
 use function Symfony\Component\DependencyInjection\Loader\Configurator\service_locator;
+
+use Symfony\Component\DependencyInjection\Loader\Configurator\ServicesConfigurator;
+
 use function Symfony\Component\DependencyInjection\Loader\Configurator\tagged_iterator;
 
 use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
@@ -108,11 +117,43 @@ final class RealtimeSessionBundle extends AbstractBundle
                     ->info('The Monolog channel the store and the storage log to; by default the "logger" service')
                     ->defaultNull()
                 ->end()
+                ->arrayNode('index')
+                    ->info('A RediSearch index of the sessions, to find them by the values they hold; made at deploy by realtime-session:index:create')
+                    ->canBeEnabled()
+                    ->children()
+                        ->scalarNode('name')
+                            ->info('What the index\'s name begins with, unique on the server; by default "<prefix>:index"')
+                            ->defaultNull()
+                        ->end()
+                        ->arrayNode('fields')
+                            ->info('The fields a query reads, by the names it calls them: an attribute\'s value by its "path", or "created" and "last_used" without one')
+                            ->useAttributeAsKey('name')
+                            ->normalizeKeys(false)
+                            ->arrayPrototype()
+                                ->children()
+                                    ->variableNode('path')
+                                        ->info('An attribute\'s name, or a list of keys from an attribute down to a value inside it')
+                                        ->defaultNull()
+                                    ->end()
+                                    ->enumNode('type')
+                                        ->info('tag: matched whole and case-sensitively; text: by its words; numeric: by range. By default tag, and numeric for "created" and "last_used"')
+                                        ->values([IndexField::TAG, IndexField::TEXT, IndexField::NUMERIC])
+                                        ->defaultNull()
+                                    ->end()
+                                    ->booleanNode('sortable')
+                                        ->info('Keeps the value for sorting by it')
+                                        ->defaultFalse()
+                                    ->end()
+                                ->end()
+                            ->end()
+                        ->end()
+                    ->end()
+                ->end()
             ->end();
     }
 
     /**
-     * @param array{dsn: ?string, client: ?string, subscriber_dsn: ?string, prefix: string, lifetime: ?int, lock: array{lifetime: int, wait: int}, logger_channel: ?string} $config the DSNs carry passwords
+     * @param array{dsn: ?string, client: ?string, subscriber_dsn: ?string, prefix: string, lifetime: ?int, lock: array{lifetime: int, wait: int}, logger_channel: ?string, index: array{enabled: bool, name: scalar|null, fields: array<string, array{path: mixed, type: ?string, sortable: bool}>}} $config the DSNs carry passwords
      */
     public function loadExtension(#[\SensitiveParameter] array $config, ContainerConfigurator $container, ContainerBuilder $builder): void
     {
@@ -210,6 +251,133 @@ final class RealtimeSessionBundle extends AbstractBundle
                 ->args([service_closure('realtime_session.store')])
                 ->tag('console.command');
         }
+
+        if ($config['index']['enabled']) {
+            self::loadIndex($config['index'], $config['prefix'], $services);
+        }
+    }
+
+    /**
+     * The index and its commands, there only when the index is enabled.
+     *
+     * @param array{name: scalar|null, fields: array<string, array{path: mixed, type: ?string, sortable: bool}>} $config
+     * @param string                                                                                             $prefix the store's
+     */
+    private static function loadIndex(array $config, string $prefix, ServicesConfigurator $services): void
+    {
+        if ([] === $config['fields']) {
+            throw new InvalidConfigurationException('The path "realtime_session.index.fields" must name at least one field when the index is enabled.');
+        }
+
+        // each refused here rather than when the index is first used
+        try {
+            SessionIndex::checkPrefix($prefix);
+        } catch (\InvalidArgumentException $e) {
+            throw new InvalidConfigurationException(\sprintf('The path "realtime_session.prefix" is refused: %s', $e->getMessage()), 0, $e);
+        }
+
+        $indexName = $config['name'];
+
+        if (null !== $indexName) {
+            try {
+                // a value of another type as an empty one
+                SessionIndex::checkName(\is_string($indexName) ? $indexName : '');
+            } catch (\InvalidArgumentException $e) {
+                throw new InvalidConfigurationException(\sprintf('The path "realtime_session.index.name" is refused: %s', $e->getMessage()), 0, $e);
+            }
+        } else {
+            try {
+                // the name the index takes from the prefix without one
+                SessionIndex::checkName($prefix.':index');
+            } catch (\InvalidArgumentException $e) {
+                throw new InvalidConfigurationException(\sprintf('The path "realtime_session.prefix" makes the session index\'s name, which is refused: %s Set "realtime_session.index.name" to name it otherwise.', $e->getMessage()), 0, $e);
+            }
+        }
+
+        $fields = [];
+
+        foreach ($config['fields'] as $name => $field) {
+            $name = (string) $name;
+            $at = \sprintf('realtime_session.index.fields.%s', $name);
+
+            if (1 !== preg_match(SessionIndex::FIELD_NAME, $name)) {
+                throw new InvalidConfigurationException(\sprintf('The name of the field "%s" must be a letter followed by up to 63 letters, digits or underscores.', $at));
+            }
+
+            if (null === $field['path']) {
+                $factory = match ($name) {
+                    IndexField::CREATED => 'created',
+                    IndexField::LAST_USED => 'lastUsed',
+                    default => throw new InvalidConfigurationException(\sprintf('The field "%s" needs a "path"; only "created" and "last_used" read the session\'s metadata.', $at)),
+                };
+
+                if (null !== $field['type'] && IndexField::NUMERIC !== $field['type']) {
+                    throw new InvalidConfigurationException(\sprintf('The field "%s" holds a time in seconds: its type is numeric, "%s" given.', $at, $field['type']));
+                }
+
+                $arguments = [$field['sortable']];
+            } else {
+                $factory = $field['type'] ?? IndexField::TAG;
+                $path = self::indexPath($field['path'], $at);
+                $arguments = [$path, $field['sortable']];
+            }
+
+            $fields[$name] = inline_service(IndexField::class)
+                ->factory([IndexField::class, $factory])
+                ->args($arguments);
+        }
+
+        $services->set('realtime_session.index', SessionIndex::class)
+            ->args([
+                '$store' => service('realtime_session.store'),
+                '$fields' => $fields,
+                '$name' => $indexName,
+            ]);
+        $services->alias(SessionIndex::class, 'realtime_session.index');
+
+        if (class_exists(Command::class)) {
+            foreach (['create' => CreateIndexCommand::class, 'drop' => DropIndexCommand::class, 'status' => IndexStatusCommand::class] as $name => $class) {
+                $services->set('realtime_session.command.index_'.$name, $class)
+                    ->args([service_closure('realtime_session.index')])
+                    ->tag('console.command');
+            }
+        }
+    }
+
+    /**
+     * A field's path as IndexField takes it, refused here rather than when
+     * the index is first used.
+     *
+     * @return string|list<string>
+     */
+    private static function indexPath(mixed $path, string $at): string|array
+    {
+        $refused = \sprintf('The "path" of the field "%s" must be an attribute\'s name or a non-empty list of keys.', $at);
+
+        if (\is_array($path) && array_is_list($path) && [] !== $path) {
+            $segments = [];
+
+            foreach ($path as $segment) {
+                if (!\is_string($segment) && !\is_int($segment)) {
+                    throw new InvalidConfigurationException($refused);
+                }
+
+                $segments[] = (string) $segment;
+            }
+
+            $path = $segments;
+        } elseif (!\is_string($path) || '' === $path) {
+            throw new InvalidConfigurationException($refused);
+        }
+
+        try {
+            // the checks of every path, from the configuration or not
+            IndexField::tag($path);
+        } catch (\InvalidArgumentException $e) {
+            throw new InvalidConfigurationException(\sprintf('The "path" of the field "%s" is refused: %s', $at, $e->getMessage()), 0, $e);
+        }
+
+        return $path;
     }
 
     public function build(ContainerBuilder $container): void

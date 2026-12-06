@@ -12,11 +12,14 @@ declare(strict_types=1);
 namespace Artigo\Session\Tests\Store;
 
 use Artigo\Session\Flash\RealtimeFlashBag;
+use Artigo\Session\Search\IndexField;
+use Artigo\Session\Search\SessionIndex;
 use Artigo\Session\Storage\RealtimeSessionStorage;
 use Artigo\Session\Store\LockException;
 use Artigo\Session\Store\RedisJsonSessionStore;
 use Artigo\Session\Store\StoreException;
 use Artigo\Session\Tests\Connection;
+use Artigo\Session\Tests\Search\IndexTestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -67,9 +70,9 @@ final class TraceArgumentsTest extends StoreTestCase
         $redis = Connection::connect();
         $redis->setOption(\Redis::OPT_READ_TIMEOUT, 0.25);
         $store = $this->store(redis: $redis);
-        // the library is loaded before the server is kept busy
+        // the library is loaded before the server holds the write
         $store->touch(self::id());
-        $this->keepBusy(600);
+        $this->pauseWrites(600);
 
         try {
             $store->set($id, ['a'], 1);
@@ -183,6 +186,157 @@ final class TraceArgumentsTest extends StoreTestCase
             self::assertCarriesNone([$id], $e);
         } finally {
             $spy->before = null;
+        }
+    }
+
+    /**
+     * A search hit whose values cannot be read throws without the id the
+     * hit carries, and without its values.
+     */
+    public function testASearchHitThatCannotBeReadThrowsWithoutTheId(): void
+    {
+        IndexTestCase::requireSearch($this->redis);
+        $id = self::id();
+        $store = $this->store();
+        $store->set($id, ['_sf2_attributes', 'user_id'], 'alice');
+        $spy = Connection::connect(new SpyRedis());
+        $index = new SessionIndex($this->store(redis: $spy), ['user_id' => IndexField::tag('user_id')]);
+
+        try {
+            $index->create();
+
+            while ($index->status()->building) {
+                usleep(5_000);
+            }
+
+            self::assertSame([$id], $index->ids('*'));
+            // the attributes' value cut short, its value kept
+            $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.SEARCH' === $command && \is_array($reply)
+                ? json_decode(str_replace('{\"user_id\":\"alice\"}', '{\"user_id\":\"alice\"', (string) json_encode($reply)), true)
+                : $reply;
+
+            try {
+                $index->search('*');
+                self::fail('the hit was read');
+            } catch (StoreException $e) {
+                self::assertStringContainsString('cannot be read', $e->getMessage());
+                self::assertContains('hit', array_column($e->getTrace(), 'function'), 'thrown while the hit is read');
+                self::assertCarriesNone([$id, 'alice'], $e);
+            }
+        } finally {
+            $spy->answer = null;
+            IndexTestCase::dropIndexesOf($this->redis, $this->prefix);
+        }
+    }
+
+    /**
+     * Each way to search, with the query it is given.
+     *
+     * @return iterable<string, array{\Closure(SessionIndex, string): mixed}>
+     */
+    public static function searches(): iterable
+    {
+        yield 'count' => [static fn (SessionIndex $index, string $query): int => $index->count($query)];
+        yield 'search' => [static fn (SessionIndex $index, string $query): mixed => $index->search($query)];
+        yield 'ids' => [static fn (SessionIndex $index, string $query): array => $index->ids($query)];
+    }
+
+    /**
+     * A search the server refuses throws without the query, which may hold
+     * a value of a session.
+     *
+     * @param \Closure(SessionIndex, string): mixed $search
+     */
+    #[DataProvider('searches')]
+    public function testARefusedSearchThrowsWithoutTheQuery(\Closure $search): void
+    {
+        IndexTestCase::requireSearch($this->redis);
+        $value = self::id();
+        // no index was made: the server refuses the search
+        $index = new SessionIndex($this->store(), ['user_id' => IndexField::tag('user_id')]);
+
+        try {
+            $search($index, '@user_id:'.SessionIndex::tag($value));
+            self::fail('the search went through');
+        } catch (StoreException $e) {
+            self::assertStringContainsString(SessionIndex::CREATE_COMMAND, $e->getMessage());
+            self::assertInstanceOf(\RedisException::class, $e->getPrevious(), 'the client threw');
+            self::assertCarriesNone([$value], $e);
+        }
+    }
+
+    /**
+     * Each helper given a value it refuses beside one of a session.
+     *
+     * @return iterable<string, array{\Closure(string): string}>
+     */
+    public static function refusedValues(): iterable
+    {
+        yield 'a tag with a control character' => [static fn (string $value): string => SessionIndex::tag($value, "x\x01")];
+        yield 'an empty tag' => [static fn (string $value): string => SessionIndex::tag($value, '')];
+        yield 'a tag that is not UTF-8' => [static fn (string $value): string => SessionIndex::tag($value."\xff")];
+        yield 'a text that is not UTF-8' => [static fn (string $value): string => SessionIndex::text($value."\xff")];
+    }
+
+    /**
+     * A value a helper refuses throws without the values it was given, which
+     * may be a session's.
+     *
+     * @param \Closure(string): string $build
+     */
+    #[DataProvider('refusedValues')]
+    public function testARefusedValueThrowsWithoutTheValues(\Closure $build): void
+    {
+        $value = self::id();
+
+        try {
+            $build($value);
+            self::fail('the value was taken');
+        } catch (\InvalidArgumentException $e) {
+            self::assertCarriesNone([$value], $e);
+        }
+    }
+
+    /**
+     * The server's words for the last session the index left out are shown
+     * without a session's key, should they name one.
+     */
+    public function testTheIndexsLastFailureNamesNoSession(): void
+    {
+        IndexTestCase::requireSearch($this->redis);
+        $id = self::id();
+        $key = $this->prefix.':{'.$id.'}';
+        $this->store()->set($id, ['_sf2_attributes', 'user_id'], 42);
+        $spy = Connection::connect(new SpyRedis());
+        $index = new SessionIndex($this->store(redis: $spy), ['user_id' => IndexField::tag('user_id')]);
+        // the words of the last failure, as if they named the session's key
+        $name = static function (array $flat) use (&$name, $key): array {
+            foreach ($flat as $i => $value) {
+                if (\is_array($value)) {
+                    $flat[$i] = $name($value);
+                } elseif ('last indexing error' === $value) {
+                    $flat[$i + 1] = 'Invalid JSON type at '.$key;
+                }
+            }
+
+            return $flat;
+        };
+
+        try {
+            $index->create();
+
+            while ($index->status()->building) {
+                usleep(5_000);
+            }
+
+            $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply) ? $name($reply) : $reply;
+            $status = $index->status();
+
+            self::assertSame(1, $status->failures);
+            self::assertSame('Invalid JSON type at '.$this->prefix.':{…}', $status->lastFailure);
+        } finally {
+            $spy->answer = null;
+            IndexTestCase::dropIndexesOf($this->redis, $this->prefix);
         }
     }
 

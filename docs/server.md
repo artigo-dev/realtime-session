@@ -31,7 +31,7 @@ Every key of the package expires by itself: a document after the session's lifet
 
 So give the sessions a server of their own with `noeviction`, Redis's default policy. `maxmemory` and `maxmemory-policy` hold for the whole server, all its databases: a cache in another database fills the same memory, and a cache needs a policy that evicts.
 
-A server that is full under `noeviction` goes on with what frees memory or holds it level: a session starts and is read, a logout ends it, values and flashes are removed and taken, and locks are given back. What adds data is refused, changes nothing and throws a `StoreException` that carries the server's OOM error: a write (`set()`, `increment()`, `append()`, a flash added), taking a lock (`update()`, `getLocked()`), and a login's id change. An id change the server refuses between its two steps is put back on the old id. Either way the login is not signed in: the request stores nothing more in the session but flash messages, sends no cookie, and the visitor signs in again. A flash message the full server refuses in that request is dropped and logged as a warning, not thrown, so the response that tells the visitor still goes out.
+A server that is full under `noeviction` goes on with what frees memory or holds it level: a session starts and is read, a logout ends it, values and flashes are removed and taken, and locks are given back. What adds data is refused, changes nothing and throws a `StoreException` that carries the server's OOM error: a write (`set()`, `increment()`, `append()`, a flash added), taking a lock (`update()`, `getLocked()`), and a login's id change. An id change the server refuses between its two steps is put back on the old id. Either way the login is not signed in: the request stores nothing more in the session but flash messages, sends no cookie, and the visitor signs in again. A flash message the full server refuses in that request is dropped and logged as a warning, not thrown, so the response that tells the visitor still goes out. A search of the session index answers no hits on a full server, unless `search-on-oom` is `fail` ([Searching sessions](#searching-sessions)).
 
 ## Replicas and failover
 
@@ -68,3 +68,25 @@ ACL SETUSER session-functions reset on >functions-secret +function|load +functio
 Whoever signs in as this user can change the code that the session calls of every application on the server run. So it belongs to the server's operator: one user for the whole server, which the deploys of all its applications share, not one per application, and an application's own user never gets these rights.
 
 Without `function|load` for the application's user, a library lost from the server, by a restart without persistence say, comes back only when this user loads it again.
+
+### Searching sessions
+
+An application that searches its sessions ([Finding sessions](search.md)) adds one command to its user:
+
+```
+ACL SETUSER shop-sessions +ft.search
+```
+
+It searches only an index of keys its own key rule covers: a search of another application's index is refused with `NOPERM`. It needs nothing else, and it cannot make, drop or inspect an index.
+
+The index is made and dropped at deploy by the user that loads the library, which gets one more rule for each application whose sessions are searched; checked on Redis 8.10 and 8.12:
+
+```
+ACL SETUSER session-functions %R~shop-session:* +ft.create +ft.dropindex +ft.info +ft._list
+```
+
+- `+ft.create` and `+ft.dropindex` make and drop the index; `+ft._list` and `+ft.info` show what there is, for `realtime-session:index:create` and `realtime-session:index:status`.
+- `%R~shop-session:*` lets it read those keys and never write them: the server asks for it before it shows or drops an index of them. Without it, `FT.INFO` and `FT.DROPINDEX` are refused with `NOPERM`. An index of the same name whose keys this user may not read is taken for another application's: the commands pass it over. A command this user may not run at all, `FT.INFO` without `+ft.info` say, makes the commands fail with a `StoreException` that names it, not pass an index over.
+- `FT.SEARCH` is not among them: this user makes the index and does not read the sessions.
+
+A server whose sessions are searched sets `search-on-oom fail` and `search-on-timeout fail`. Under their default, `return`, a full server answers a search with no hits and a slow one with those found in time, and nothing says so: an operator reads "0 sessions" for a user who has some ([The server](search.md#the-server)).

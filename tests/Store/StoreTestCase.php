@@ -25,11 +25,6 @@ use PHPUnit\Framework\TestCase;
  */
 abstract class StoreTestCase extends TestCase
 {
-    /**
-     * Counts to ARGV[1].
-     */
-    private const BUSY_SCRIPT = 'local x = 0 for i = 1, tonumber(ARGV[1]) do x = x + 1 end return x';
-
     protected \Redis $redis;
 
     protected string $prefix;
@@ -40,11 +35,12 @@ abstract class StoreTestCase extends TestCase
     private array $processes = [];
 
     /**
-     * The connections keepBusy() opened, closed after the test.
+     * The connections pauseWrites() paused the server through, which end the
+     * pause after the test.
      *
-     * @var list<resource>
+     * @var list<\Redis>
      */
-    private array $busySockets = [];
+    private array $pausing = [];
 
     protected function setUp(): void
     {
@@ -60,11 +56,12 @@ abstract class StoreTestCase extends TestCase
 
         $this->processes = [];
 
-        foreach ($this->busySockets as $socket) {
-            fclose($socket);
+        foreach ($this->pausing as $redis) {
+            $redis->rawCommand('CLIENT', 'UNPAUSE');
+            $redis->close();
         }
 
-        $this->busySockets = [];
+        $this->pausing = [];
 
         if (isset($this->redis)) {
             Connection::sweep($this->redis, $this->prefix.':*');
@@ -212,57 +209,17 @@ abstract class StoreTestCase extends TestCase
     }
 
     /**
-     * Keeps the server of REDIS_DSN busy with a script for $ms, and returns
-     * while the script runs: a command sent meanwhile is run after it, and
-     * its answer comes that late. The script's own answer is never read.
+     * Has the server of REDIS_DSN hold every write it is sent for $ms, a
+     * function call of the store's that writes among them: such a command
+     * runs, and is answered, once the pause is over. The server keeps the
+     * time, so the load on the client's machine does not move it, and the
+     * pause has begun when this returns.
      */
-    protected function keepBusy(int $ms): void
+    protected function pauseWrites(int $ms): void
     {
-        $loops = (int) ($ms / 1000 * $this->loopsPerSecond());
-        $parts = parse_url(Connection::dsn());
-        self::assertIsArray($parts);
-        $socket = stream_socket_client(\sprintf('tcp://%s:%d', $parts['host'] ?? '127.0.0.1', $parts['port'] ?? 6379), $code, $message, 2.0);
-        self::assertIsResource($socket, (string) $message);
-        $commands = [];
-
-        if (isset($parts['pass'])) {
-            $commands[] = isset($parts['user']) ? ['AUTH', $parts['user'], $parts['pass']] : ['AUTH', $parts['pass']];
-        }
-
-        // a script reads one time from TIME throughout, so it counts instead
-        $commands[] = ['EVAL', self::BUSY_SCRIPT, '0', (string) $loops];
-        $resp = '';
-
-        foreach ($commands as $command) {
-            $resp .= '*'.\count($command)."\r\n";
-
-            foreach ($command as $part) {
-                $resp .= '$'.\strlen($part)."\r\n".$part."\r\n";
-            }
-        }
-
-        self::assertSame(\strlen($resp), fwrite($socket, $resp));
-        $this->busySockets[] = $socket;
-        // the script is running before the caller's command is sent
-        usleep(20_000);
-    }
-
-    /**
-     * How many loops of BUSY_SCRIPT the server runs in a second, measured
-     * by short runs at each call: the speed changes with the load on the
-     * machine, and a busy time from a speed measured earlier may be far off.
-     */
-    private function loopsPerSecond(): float
-    {
-        $count = 2_000_000;
-        $fastest = \INF;
-
-        // the faster of two: a run the machine held up reads as too slow
-        for ($run = 0; $run < 2; ++$run) {
-            $fastest = min($fastest, self::timed(fn () => $this->redis->eval(self::BUSY_SCRIPT, [(string) $count])));
-        }
-
-        return $count / max($fastest, 0.001);
+        $redis = Connection::connect();
+        $this->pausing[] = $redis;
+        self::assertTrue($redis->rawCommand('CLIENT', 'PAUSE', (string) $ms, 'WRITE'));
     }
 
     /**

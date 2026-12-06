@@ -720,6 +720,103 @@ final class RedisJsonSessionStore implements SessionStoreInterface
     }
 
     /**
+     * The client the store sends its commands through.
+     *
+     * @internal
+     */
+    public function client(): \Redis|\RedisCluster
+    {
+        return $this->redis;
+    }
+
+    /**
+     * @internal
+     */
+    public function prefix(): string
+    {
+        return $this->prefix;
+    }
+
+    /**
+     * What the key of every session document begins with.
+     *
+     * @internal
+     */
+    public function documentKeyPrefix(): string
+    {
+        return $this->prefix.':{';
+    }
+
+    /**
+     * The id a session's JSON key names, and whether the key is the copy an
+     * id change keeps aside under its old id rather than the document; null
+     * for any other key.
+     *
+     * @internal
+     *
+     * @return array{string, bool}|null
+     */
+    public function idOfKey(#[\SensitiveParameter] string $key): ?array
+    {
+        $start = $this->documentKeyPrefix();
+        $moving = str_ends_with($key, '}:moving');
+
+        if (!str_starts_with($key, $start) || (!$moving && !str_ends_with($key, '}'))) {
+            return null;
+        }
+
+        $id = substr($key, \strlen($start), $moving ? -\strlen('}:moving') : -1);
+
+        return 1 === preg_match(self::ID_PATTERN, $id) ? [$id, $moving] : null;
+    }
+
+    /**
+     * The JSONPath that addresses the value at $path in a session document,
+     * as this store's own reads and writes address it.
+     *
+     * @internal
+     *
+     * @param array<mixed> $path
+     *
+     * @throws \InvalidArgumentException for a path the store refuses
+     */
+    public function valuePath(array $path): string
+    {
+        return self::jsonPath($this->checkPath($path));
+    }
+
+    /**
+     * The JSONPath of the session's creation time ("created") or of its
+     * last write or touch ("last_used"), in Unix seconds of the server's clock.
+     *
+     * @internal
+     */
+    public function metadataPath(string $name): string
+    {
+        // the names functions.lua gives them
+        $field = match ($name) {
+            'created' => 'c',
+            'last_used' => 'u',
+            default => throw new \InvalidArgumentException(\sprintf('The metadata holds "created" and "last_used", "%s" given.', $name)),
+        };
+
+        return self::jsonPath([$this->metaKey, $field]);
+    }
+
+    /**
+     * The PHP value of a value of a session document given as JSON, objects
+     * rebuilt as a read rebuilds them.
+     *
+     * @internal
+     *
+     * @throws \JsonException for text that is no JSON
+     */
+    public function decodeValue(#[\SensitiveParameter] string $json): mixed
+    {
+        return $this->codec->decode(json_decode($json, true, 512, \JSON_THROW_ON_ERROR));
+    }
+
+    /**
      * Ends one id and answers the id its mark names, null when none.
      */
     private function endOne(#[\SensitiveParameter] string $id): ?string

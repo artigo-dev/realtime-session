@@ -47,6 +47,8 @@ use Symfony\Component\Security\Http\Authentication\ExposeSecurityLevel;
  *     first     test, with this bundle registered before the framework's
  *     held      test, with a lock lifetime of HELD_LOCK_MS, on the client
  *               "app.spy_redis", which a test can hold up before a command
+ *     index     test, with the session index and the listener that writes
+ *               the user's identifier at login, as the README configures them
  *
  * The Redis server and the key prefix come from the environment variables
  * RS_APP_DSN and RS_APP_PREFIX, so each test has keys of its own; the
@@ -67,6 +69,11 @@ final class Kernel extends BaseKernel
      * The lock lifetime of the held variant, in milliseconds.
      */
     public const HELD_LOCK_MS = 300;
+
+    /**
+     * The index the README configures under "Finding sessions".
+     */
+    public const README_INDEX = ['fields' => ['user_id' => ['path' => 'user_id'], 'last_used' => ['sortable' => true]]];
 
     /**
      * @param array<string, array<mixed>> $overrides configuration per extension, merged over the variant's; a null
@@ -189,6 +196,10 @@ final class Kernel extends BaseKernel
             ->autowire(false)
             ->factory([Connection::class, 'connect'])
             ->args([inline_service(SpyRedis::class)->autowire(false)]);
+
+        if ('index' === $this->environment) {
+            $services->set(StoreUserId::class);
+        }
     }
 
     /**
@@ -313,6 +324,10 @@ final class Kernel extends BaseKernel
             unset($config['realtime_session']['dsn']);
             $config['realtime_session']['client'] = 'app.spy_redis';
             $config['realtime_session']['lock'] = ['lifetime' => self::HELD_LOCK_MS, 'wait' => 2 * self::HELD_LOCK_MS];
+        }
+
+        if ('index' === $this->environment) {
+            $config['realtime_session']['index'] = self::README_INDEX;
         }
 
         return $config;

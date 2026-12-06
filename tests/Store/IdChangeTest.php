@@ -204,8 +204,8 @@ final class IdChangeTest extends StoreTestCase
     }
 
     /**
-     * The server runs the step, but its answer comes after the client's read
-     * timeout: the step is asked again, and the session arrives all the same.
+     * The step's answer does not come within the client's read timeout: the
+     * step is asked again, once, and the session arrives all the same.
      */
     #[DataProvider('steps')]
     public function testARenameWhoseAnswerWasLostIsAskedAgain(string $step): void
@@ -215,22 +215,22 @@ final class IdChangeTest extends StoreTestCase
         $this->store()->set($id, ['a'], 1);
         $spy = Connection::connect(new SpyRedis());
         $spy->setOption(\Redis::OPT_READ_TIMEOUT, 0.5);
-        $busy = false;
-        $spy->before = function (string $command, mixed ...$arguments) use ($step, &$busy): void {
+        $paused = false;
+        $spy->before = function (string $command, mixed ...$arguments) use ($step, &$paused): void {
             $function = $arguments[0] ?? null;
 
-            if (!$busy && 'FCALL' === $command && \is_string($function) && str_ends_with($function, $step)) {
-                $busy = true;
-                // past the first try's timeout and over within the second's:
-                // a busy time from about 0.55 s to 1.05 s passes
-                $this->keepBusy(700);
+            if (!$paused && 'FCALL' === $command && \is_string($function) && str_ends_with($function, $step)) {
+                $paused = true;
+                // past the first try's timeout of 0.5 s and over within the
+                // second's, which is sent at about 0.5 s: 0.25 s either way
+                $this->pauseWrites(750);
             }
         };
         $store = new RedisJsonSessionStore($spy, $this->prefix, 60);
 
         self::assertTrue($store->rename($id, $newId));
 
-        self::assertTrue($busy, 'the server was busy at the step');
+        self::assertTrue($paused, 'the server held the step');
         self::assertSame(['a' => 1], $this->store()->all($newId));
         self::assertSame(SessionState::Ended, $this->store()->touch($id)->state);
         self::assertFalse($this->exists($this->movingKey($id)), 'nothing is left aside');

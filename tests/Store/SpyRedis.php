@@ -15,7 +15,7 @@ namespace Artigo\Session\Tests\Store;
  * Records every raw command the store sends, and every subscribe() as a
  * SUBSCRIBE, and runs $before ahead of each, for a test that has something
  * happen just before a command. $rewrite changes a raw command's arguments
- * before it is sent.
+ * before it is sent, $answer its reply before the caller reads it.
  */
 final class SpyRedis extends \Redis
 {
@@ -34,6 +34,11 @@ final class SpyRedis extends \Redis
      */
     public ?\Closure $rewrite = null;
 
+    /**
+     * @var (\Closure(string, mixed): mixed)|null
+     */
+    public ?\Closure $answer = null;
+
     public function rawCommand(string $command, mixed ...$args): mixed
     {
         $this->commands[] = [$command, ...array_values($args)];
@@ -46,7 +51,9 @@ final class SpyRedis extends \Redis
             $args = ($this->rewrite)($command, array_values($args));
         }
 
-        return parent::rawCommand($command, ...$args);
+        $reply = parent::rawCommand($command, ...$args);
+
+        return null === $this->answer ? $reply : ($this->answer)($command, $reply);
     }
 
     /**

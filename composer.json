@@ -55,7 +55,7 @@
         "symfony/framework-bundle": "<8.2"
     },
     "suggest": {
-        "symfony/console": "For the realtime-session:functions:load and :prune commands",
+        "symfony/console": "For the realtime-session:functions:* and realtime-session:index:* commands",
         "symfony/framework-bundle": "To set the session up through RealtimeSessionBundle"
     },
     "autoload": {
@@ -73,7 +73,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-main": "0.1.x-dev"
+            "dev-main": "0.2.x-dev"
         }
     }
 }

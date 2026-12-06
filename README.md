@@ -278,6 +278,99 @@ $session->get('price');                           // new Money(2600, 'EUR')
 
 As a whole, the change runs under the value's lock and through the class: the closure gets a `Money`, and the one it returns is stored. A path changes its one field in place without loading the object, so two requests can change different fields of it at once. A write by path goes around the class, though: keep the type the class expects, or `fromSession()` refuses the data and the value reads back as its map, `__class` included ([Reading back](docs/values.md#reading-back)).
 
+### Finding sessions
+
+Where is alice signed in? A RediSearch index of the sessions answers, and the server keeps it up to date with every write. The configuration names the fields a search reads:
+
+```yaml
+# config/packages/realtime_session.yaml
+realtime_session:
+    dsn: '%env(SESSION_REDIS_DSN)%'
+    index:
+        fields:
+            user_id: { path: user_id }
+            last_used: { sortable: true }
+```
+
+`user_id` reads the attribute of that name, as a tag, a value matched whole; `last_used` is the time of the session's last write or touch, which the store keeps itself. A field is a tag, a text or a number, and its path may lead into an attribute: [docs/search.md](docs/search.md).
+
+The index is made at deploy, after the function library and by the same user, with the rights in [docs/server.md](docs/server.md#searching-sessions). It reads the sessions there are, and the command waits until it has:
+
+```
+bin/console realtime-session:index:create --dsn="redis://session-functions:functions-secret@redis:6379"
+```
+
+Symfony keeps the signed-in user in a serialized string, which no search reads, so the application writes the user's identifier at login, on the firewall whose logins keep a session:
+
+```php
+use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
+use Symfony\Component\Security\Http\Event\LoginSuccessEvent;
+
+#[AsEventListener(dispatcher: 'security.event_dispatcher.main')]
+final class StoreUserId
+{
+    public function __invoke(LoginSuccessEvent $event): void
+    {
+        $event->getRequest()->getSession()->set('user_id', $event->getUser()->getUserIdentifier());
+    }
+}
+```
+
+`main` is the firewall's name. Without `dispatcher`, Symfony runs a listener of a login on every firewall, a stateless API's too, which signs in on each request: each would start a session. A session signed in before the listener is deployed holds no `user_id`, so a search by user does not find it until that user signs in again.
+
+On a page behind the admin's firewall, given `SessionIndex $index` and `SessionStoreInterface $store`, alice's sessions are counted, listed and ended:
+
+```php
+$query = '@user_id:'.SessionIndex::tag($userId);
+
+$index->count($query);                                    // 2
+$page = $index->search($query, sortBy: 'last_used', ascending: false);
+$page->hits[0]->attributes['user_id'];                    // 'alice'
+while ([] !== $ids = $index->ids($query, limit: 100)) {
+    array_map($store->end(...), $ids);
+}
+$index->count($query);                                    // 0
+```
+
+`search()` and `ids()` answer one page, 10 hits by default, so the ids are asked for again until none is left: a user signed in on more browsers than one page holds loses them all.
+
+More fields take more kinds of query. With these, a field of the `Money` of [Objects](#objects) among them:
+
+```yaml
+realtime_session:
+    index:
+        fields:
+            user_id: { path: user_id }
+            name: { path: [profile, name], type: text }
+            amount: { path: [price, amount], type: numeric }
+            visits: { path: visits, type: numeric, sortable: true }
+            last_used: { sortable: true }
+```
+
+and the sessions of alice (Alice Smith, a price of 19.99, 12 visits), bob (Bob Stone, 5.00, 7 visits) and carol (Carol Smith, 1 visit), a query finds by word, by range, by a field of an object, and a page sorted:
+
+```php
+$index->count('@name:'.SessionIndex::text('smith'));                   // 2
+$index->count('@amount:'.SessionIndex::range(1000, null));             // 1
+$index->count('@visits:'.SessionIndex::range(5, null).' -@user_id:'.SessionIndex::tag('bob')); // 1
+$index->count('@last_used:'.SessionIndex::range(time() - 3600, null)); // 3
+$page = $index->search('*', limit: 2, offset: 2, sortBy: 'visits', ascending: false);
+$page->total;                                                          // 3
+$page->hits[0]->attributes['user_id'];                                 // 'carol'
+$index->search('@amount:'.SessionIndex::range(1000, null))->hits[0]->attributes['price']->amount; // 1999
+```
+
+Every type of field and query, each with what it finds, runs in [examples/find-sessions.php](examples/find-sessions.php) against a server of your own.
+
+- A query is RediSearch's own. Build each part that holds a value with `SessionIndex::tag()`, `text()` or `range()`: they escape it, so a value from a request cannot change the query.
+- A hit carries the session's id. Whoever reads it can take that session over or end it: the page belongs behind the admin, and the ids never go to a log.
+- A hit's attributes are what the session reads, objects rebuilt. A write is found at once; an ended session leaves the index at once, an expired one as Redis removes it.
+- A session whose id is being changed, at a login say, is found under its old id, for a moment under both; ending either id ends it.
+- A session whose value has another type than its field, a number in a tag field say, is left out of the index until the value changes; `realtime-session:index:status` counts these.
+- Ending a session signs its browser out, but a remember-me cookie signs it in again; Symfony ends those itself, on a changed password say.
+- RediSearch indexes database 0 only. On a Redis Cluster the index covers every node.
+- After the fields change, a search fails with a `StoreException` naming the command until the index is made again at deploy.
+
 ## How it works
 
 A session is one JSON document. Every key of a session carries the id as its hash tag, so on a Redis Cluster a session lives in one slot:
@@ -321,10 +414,10 @@ As in Symfony, `start()` counts as use of the session, and a page whose firewall
 
 - PHP 8.4.1 or later with phpredis (`ext-redis`) 6.1 or later
 - Symfony 8.2 or later: http-foundation, http-kernel and event-dispatcher; the bundle also needs framework-bundle, and its commands console. The profiler's request panel shows the session's values from Symfony 8.3 on; on 8.2 it shows where the session was used
-- Redis 8.10 or later with RedisJSON, a single server or a Redis Cluster; the official Redis 8 images bundle RedisJSON
+- Redis 8.10 or later with RedisJSON, a single server or a Redis Cluster; the official Redis 8 images bundle RedisJSON, and the search module that [finding sessions](#finding-sessions) needs
 - A Redis server for the sessions alone, with `maxmemory-policy noeviction`, Redis's default: every key of the package expires, so under any other policy a full server may evict sessions, held locks and the marks of ended ids (see [docs/server.md](docs/server.md#memory))
 
-CI runs the suite on PHP 8.4 and 8.5 against Redis 8.10 and the current 8.x server, and on a Redis Cluster.
+CI runs the suite on PHP 8.4, 8.5 and 8.6 against Redis 8.10 and the current 8.x server, and on a Redis Cluster.
 
 ## Running the tests
 
@@ -337,7 +430,7 @@ REDIS_DSN=redis://127.0.0.1:6379 REDIS_CLUSTER_DSN=127.0.0.1:7000,127.0.0.1:7001
 - `REDIS_ADMIN_DSN` is a server no one else uses: the tests that change its memory limit or its function libraries run there.
 - `REDIS_CLUSTER_DSN` lists the seeds of a Redis Cluster, for the group `cluster`; the application's tests of that group open `REDIS_DSN` as well.
 
-A test whose server is not set or does not answer is skipped; `--fail-on-skipped` makes that a failure. One test reads the ACL log and skips on a phpredis build that cannot; drop `--fail-on-skipped` there. The first command leaves out the group `symfony-8.3`, as CI does on Symfony 8.2, where its tests skip; on Symfony 8.3 or later, drop `--exclude-group symfony-8.3` to run them.
+A test whose server is not set or does not answer is skipped, and so is a test of the session index on a server without the search module or on a database other than 0; `--fail-on-skipped` makes that a failure. Two tests read the ACL log and skip on a phpredis build that cannot; drop `--fail-on-skipped` there. The first command leaves out the group `symfony-8.3`, as CI does on Symfony 8.2, where its tests skip; on Symfony 8.3 or later, drop `--exclude-group symfony-8.3` to run them.
 
 ## Licence
 
