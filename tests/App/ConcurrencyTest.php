@@ -54,10 +54,11 @@ final class ConcurrencyTest extends AppTestCase
         $lock = $this->lockKey($id, ['_sf2_attributes', 'item']);
 
         $holder = $this->request('prod', 'GET', '/locked/hold?ms=1500', $id);
-        $deadline = microtime(true) + 30;
+        // the monotonic clock: a step of the wall clock cuts no wait short
+        $deadline = hrtime(true) + 30 * 1_000_000_000;
 
         while (1 !== $this->redis->exists($lock)) {
-            self::assertLessThan($deadline, microtime(true), 'the holder took the lock');
+            self::assertLessThan($deadline, hrtime(true), 'the holder took the lock');
             usleep(1_000);
         }
 

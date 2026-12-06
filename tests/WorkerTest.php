@@ -112,14 +112,14 @@ final class WorkerTest extends SessionTestCase
         // the first browser again: the value its last request locked is free
         $request = new Request();
         $request->cookies->set('PHPSESSID', $firstId);
-        $startedAt = microtime(true);
+        $startedAt = hrtime(true);
         $third = $this->serve($request, static fn (RealtimeSession $session): array => [
             $session->getId(),
             $session->get('user'),
             $session->update('visits', static fn (mixed $visits): int => (\is_int($visits) ? $visits : 0) + 1),
         ]);
 
-        self::assertLessThan(1.0, microtime(true) - $startedAt);
+        self::assertLessThan(1.0, (hrtime(true) - $startedAt) / 1e9);
         self::assertSame([$firstId, 'first-user', 2], $this->answer);
         self::assertSame([], $this->setCookies($third));
     }

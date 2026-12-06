@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Artigo\Session\Tests\Search;
 
 use Artigo\Session\Search\IndexField;
+use Artigo\Session\Search\IndexNotReadyException;
 use Artigo\Session\Search\SearchResult;
 use Artigo\Session\Search\SessionHit;
 use Artigo\Session\Search\SessionIndex;
@@ -29,6 +30,17 @@ use PHPUnit\Framework\Attributes\DataProvider;
  */
 final class SessionIndexTest extends IndexTestCase
 {
+    /**
+     * Sessions enough that a search right after the index is made finds part
+     * of them.
+     */
+    private const SESSIONS = 3_000;
+
+    /**
+     * Sessions enough that the server takes a second or so to build the index.
+     */
+    private const BUILD_SESSIONS = 20_000;
+
     public function testAFieldReadsTheAttributeItNames(): void
     {
         $alice = $this->liveId(['user_id' => 'alice']);
@@ -702,29 +714,736 @@ final class SessionIndexTest extends IndexTestCase
         self::assertSame([$numeric], $index->ids('@user_id:'.SessionIndex::tag('42')));
     }
 
-    public function testASearchOfAMissingIndexNamesTheCommandThatMakesIt(): void
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function searchMethods(): iterable
     {
-        $index = $this->index(['user_id' => IndexField::tag('user_id')]);
+        yield 'count' => ['count'];
+        yield 'search' => ['search'];
+        yield 'ids' => ['ids'];
+    }
 
-        foreach ([static fn (): int => $index->count('*'), static fn (): array => $index->ids('*'), static fn (): mixed => $index->search('*')] as $search) {
+    /**
+     * A search of a missing index makes it, waits until the server has read
+     * the sessions written before, and answers for every one of them: the
+     * total of all, and the last of them by their visits on the last page.
+     * Enough sessions that a search right after the index is made finds part
+     * of them.
+     */
+    #[DataProvider('searchMethods')]
+    public function testASearchOfAMissingIndexMakesItAndAnswersForEverySession(string $method): void
+    {
+        $ids = self::plantSessions($this->redis, $this->prefix, self::SESSIONS);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['visits' => IndexField::numeric('visits', true)], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+
+        self::assertSame(self::lastOfAll($method, $ids), self::lastPage($index, $method, \count($ids)));
+
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO', 'FT.SEARCH'], self::searchCommands($spy->commands), 'found missing, made, waited for, asked');
+        self::assertTrue($index->status()->isReady());
+        self::assertSame([$index->name()], self::indexesOf($this->redis, $this->prefix));
+        $spy->close();
+    }
+
+    /**
+     * A search while another request's build runs waits until the server has
+     * read every key, and answers for every session, never for the part read
+     * so far. Sessions enough that the build takes a second or so; a server
+     * with many other keys in database 0 takes longer than the wait, and the
+     * search throws instead.
+     */
+    #[DataProvider('searchMethods')]
+    public function testASearchDuringAnotherRequestsBuildWaitsAndAnswersForEverySession(string $method): void
+    {
+        $ids = self::plantSessions($this->redis, $this->prefix, self::BUILD_SESSIONS);
+        $fields = ['visits' => IndexField::numeric('visits', true)];
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index($fields, store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::assertTrue($this->index($fields)->create(), 'another request made it');
+        $started = hrtime(true);
+
+        try {
+            self::assertSame(self::lastOfAll($method, $ids), self::lastPage($index, $method, \count($ids)));
+            self::assertSame(['FT.INFO', 'FT.SEARCH'], self::searchCommands($spy->commands), 'neither made nor searched before');
+        } catch (IndexNotReadyException $e) {
+            self::assertTrue($e->building);
+            self::assertGreaterThanOrEqual(self::buildWaitMs(), (hrtime(true) - $started) / 1_000_000);
+            self::assertSame(['FT.INFO'], self::searchCommands($spy->commands), 'neither made nor searched');
+        }
+
+        self::assertGreaterThan(1, \count(array_keys(array_column($spy->commands, 0), 'FT.INFO')), 'it waited for the build');
+        $spy->close();
+    }
+
+    /**
+     * A search waits for a build that ends while it waits, as faked here,
+     * asking the server again every fifty milliseconds or so.
+     */
+    public function testASearchWaitsForABuildThatEndsMeanwhile(): void
+    {
+        $id = $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $reads = 0;
+        // the first three reads find it still building
+        $spy->answer = static function (string $command, mixed $reply) use (&$reads): mixed {
+            return 'FT.INFO' === $command && \is_array($reply) && ++$reads <= 3 ? self::fakeInfo($reply, ['indexing' => 1]) : $reply;
+        };
+        $spy->commands = [];
+        $started = hrtime(true);
+
+        self::assertSame([$id], $index->ids('*'));
+
+        self::assertSame(4, $reads);
+        // three pauses of fifty milliseconds
+        self::assertLessThan(500, (hrtime(true) - $started) / 1_000_000, 'asked again soon');
+        self::assertSame(['FT.INFO', 'FT.SEARCH'], self::searchCommands($spy->commands));
+        $spy->close();
+    }
+
+    /**
+     * A search of an index another request is still building when five
+     * seconds have passed, as faked here, throws an IndexNotReadyException,
+     * and neither searches nor makes the index.
+     */
+    public function testASearchOfAnIndexStillBeingBuiltThrowsPastTheWait(): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply)
+            ? self::fakeInfo($reply, ['indexing' => 1, 'percent_indexed' => '0.5'])
+            : $reply;
+        $spy->commands = [];
+        $started = hrtime(true);
+
+        $e = self::notReady(static fn (): mixed => $index->search('*'));
+
+        self::assertGreaterThanOrEqual(self::buildWaitMs(), (hrtime(true) - $started) / 1_000_000);
+        self::assertTrue($e->building);
+        self::assertSame(0.5, $e->indexed);
+        self::assertSame(['FT.INFO'], self::searchCommands($spy->commands));
+        $spy->close();
+    }
+
+    /**
+     * A search of an index that is built asks FT.INFO once, then searches:
+     * one round trip more per call, for each page of a loop too.
+     */
+    public function testASearchOfABuiltIndexAsksAboutItOnceThenSearches(): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $spy->commands = [];
+
+        $index->count('*');
+        $index->search('*');
+        $index->ids('*');
+
+        self::assertSame(['FT.INFO', 'FT.SEARCH', 'FT.INFO', 'FT.SEARCH', 'FT.INFO', 'FT.SEARCH'], array_column($spy->commands, 0));
+        $spy->close();
+    }
+
+    /**
+     * An index another request makes between this search and its making
+     * counts as made: this search waits for its build too, and answers.
+     */
+    public function testAnIndexMadeMeanwhileCountsAsMade(): void
+    {
+        $ids = self::plantSessions($this->redis, $this->prefix, self::SESSIONS);
+        $fields = ['visits' => IndexField::numeric('visits', true)];
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index($fields, store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $elsewhere = $this->index($fields);
+        $spy->before = static function (string $command) use ($spy, $elsewhere): void {
+            if ('FT.CREATE' === $command) {
+                $spy->before = null;
+                self::assertTrue($elsewhere->create());
+            }
+        };
+
+        self::assertSame([$ids[self::SESSIONS - 1]], $index->ids('*', 1, self::SESSIONS - 1, 'visits'));
+        self::assertNull($spy->before, 'the index was made meanwhile');
+        self::assertSame([$index->name()], self::indexesOf($this->redis, $this->prefix));
+        $spy->close();
+    }
+
+    /**
+     * A search makes the index twice at most: one whose search answers
+     * "missing" again and again, as faked here, is made where FT.INFO finds
+     * it missing, once more where the search does, and then the search
+     * throws that it went missing again, with the server's answer chained.
+     */
+    public function testASearchMakesTheIndexTwiceAtMost(): void
+    {
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $searches = 0;
+        // the first two searches read an index that is never there
+        $spy->rewrite = static function (string $command, array $arguments) use (&$searches, $index): array {
+            $arguments = array_values($arguments);
+
+            if ('FT.SEARCH' === $command && ++$searches <= 2) {
+                $arguments[0] = $index->name().':never';
+            }
+
+            return $arguments;
+        };
+
+        try {
+            $index->count('*');
+            self::fail('the search answered');
+        } catch (StoreException $e) {
+            self::assertSame(\sprintf('The session index "%s" went missing again after the search had made it, by a flush say: try again later.', $index->name()), $e->getMessage());
+            self::assertStringContainsString('SEARCH_INDEX_NOT_FOUND', (string) $e->getPrevious()?->getMessage(), 'the search\'s answer');
+        }
+
+        self::assertSame(2, $searches);
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO', 'FT.SEARCH', 'FT.CREATE', 'FT.INFO', 'FT.SEARCH'], self::searchCommands($spy->commands), 'made twice');
+
+        self::assertSame(0, $index->count('*'), 'the next search reads the index');
+        self::assertSame([$index->name()], self::indexesOf($this->redis, $this->prefix));
+        $spy->close();
+    }
+
+    /**
+     * An index that keeps going missing while the search waits for it, as a
+     * drop before every FT.INFO takes it away here, is made twice, and the
+     * search then throws, never searching.
+     */
+    public function testAnIndexThatKeepsGoingMissingFailsTheSearchAfterTwoMakings(): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $redis = $this->redis;
+        $spy->before = static function (string $command) use ($redis, $index): void {
+            if ('FT.INFO' !== $command) {
+                return;
+            }
+
+            try {
+                $redis->rawCommand('FT.DROPINDEX', $index->name());
+            } catch (\RedisException) {
+                // not made yet
+            }
+        };
+
+        try {
+            $index->count('*');
+            self::fail('the search answered');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('went missing again', $e->getMessage());
+        }
+
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO', 'FT.CREATE', 'FT.INFO'], array_column($spy->commands, 0), 'made twice, never searched');
+        $spy->close();
+    }
+
+    /**
+     * An index dropped after this search found it built, before its search,
+     * as a flush drops it: the search makes it again, waits for its build,
+     * and answers for every session.
+     */
+    public function testAnIndexDroppedAfterItWasFoundBuiltIsMadeAgainAndWaitedFor(): void
+    {
+        $ids = self::plantSessions($this->redis, $this->prefix, self::SESSIONS);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['visits' => IndexField::numeric('visits', true)], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $redis = $this->redis;
+        $spy->before = static function (string $command) use ($spy, $redis, $index): void {
+            if ('FT.SEARCH' === $command) {
+                $spy->before = null;
+                $redis->rawCommand('FT.DROPINDEX', $index->name());
+            }
+        };
+        $spy->commands = [];
+
+        self::assertSame([$ids[self::SESSIONS - 1]], $index->ids('*', 1, self::SESSIONS - 1, 'visits'));
+
+        self::assertSame(['FT.INFO', 'FT.SEARCH', 'FT.CREATE', 'FT.INFO', 'FT.SEARCH'], self::searchCommands($spy->commands));
+        $spy->close();
+    }
+
+    /**
+     * An index dropped right after this search made it, before it asked how
+     * far the build got, is made once more, waited for and searched.
+     */
+    public function testAnIndexDroppedRightAfterItWasMadeIsMadeOnceMore(): void
+    {
+        $id = $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $redis = $this->redis;
+        $infos = 0;
+        // the FT.INFO after the making
+        $spy->before = static function (string $command) use (&$infos, $redis, $index): void {
+            if ('FT.INFO' === $command && 2 === ++$infos) {
+                $redis->rawCommand('FT.DROPINDEX', $index->name());
+            }
+        };
+
+        self::assertSame([$id], $index->ids('*'));
+
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO', 'FT.CREATE', 'FT.INFO', 'FT.SEARCH'], self::searchCommands($spy->commands));
+        self::assertSame([$index->name()], self::indexesOf($this->redis, $this->prefix));
+        $spy->close();
+    }
+
+    /**
+     * An index taken away while the search waits for another request's
+     * build, by a flush say, as a drop after the third question does here,
+     * is no index to search: the search makes it again, waits for its build,
+     * and answers for every session.
+     */
+    public function testAnIndexTakenAwayDuringTheWaitIsMadeAgain(): void
+    {
+        $ids = self::plantSessions($this->redis, $this->prefix, self::SESSIONS);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['visits' => IndexField::numeric('visits', true)], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $redis = $this->redis;
+        $reads = 0;
+        // the first three questions find it building; the fourth, dropped
+        $spy->answer = static function (string $command, mixed $reply) use (&$reads): mixed {
+            return 'FT.INFO' === $command && \is_array($reply) && ++$reads <= 3 ? self::fakeInfo($reply, ['indexing' => 1]) : $reply;
+        };
+        $spy->before = static function (string $command) use (&$reads, $redis, $index): void {
+            if ('FT.INFO' === $command && 3 === $reads) {
+                ++$reads;
+                $redis->rawCommand('FT.DROPINDEX', $index->name());
+            }
+        };
+        $spy->commands = [];
+
+        self::assertSame([$ids[self::SESSIONS - 1]], $index->ids('*', 1, self::SESSIONS - 1, 'visits'));
+
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO', 'FT.SEARCH'], self::searchCommands($spy->commands), 'made again, waited for, searched');
+        $spy->close();
+    }
+
+    /**
+     * The search's wait is one bound for the whole call: a build that ends
+     * after three seconds, an index dropped before the search, as faked
+     * here, and its build again: the search throws five seconds after it
+     * began, not five seconds after it made the index again.
+     */
+    public function testTheWaitIsOneBoundForTheWholeSearch(): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $redis = $this->redis;
+        $started = hrtime(true);
+        // the first search, which the spy has recorded before it runs a hook,
+        // finds the index dropped
+        $searched = static fn (): int => \count(array_keys(array_column($spy->commands, 0), 'FT.SEARCH', true));
+        // building for three seconds; once dropped and made again, for good
+        $spy->answer = static function (string $command, mixed $reply) use ($searched, $started): mixed {
+            $building = $searched() > 0 || (hrtime(true) - $started) / 1_000_000 < 3_000;
+
+            return 'FT.INFO' === $command && \is_array($reply) && $building ? self::fakeInfo($reply, ['indexing' => 1]) : $reply;
+        };
+        $spy->before = static function (string $command) use ($searched, $redis, $index): void {
+            if ('FT.SEARCH' === $command && 1 === $searched()) {
+                $redis->rawCommand('FT.DROPINDEX', $index->name());
+            }
+        };
+        $spy->commands = [];
+
+        $e = self::notReady(static fn (): int => $index->count('*'));
+
+        $waited = (hrtime(true) - $started) / 1_000_000;
+        self::assertTrue($e->building);
+        self::assertGreaterThanOrEqual(self::buildWaitMs(), $waited);
+        self::assertLessThan(self::buildWaitMs() + 700, $waited, 'one bound');
+        self::assertSame(['FT.INFO', 'FT.SEARCH', 'FT.CREATE', 'FT.INFO'], self::searchCommands($spy->commands));
+        $spy->close();
+    }
+
+    /**
+     * An index of this name made otherwise, by hand over other keys here,
+     * would answer for them, and nothing would say so: every search throws
+     * that it was made otherwise, naming the command that makes it anew, and
+     * searches nothing, until create() makes it again.
+     */
+    public function testEverySearchOfAnIndexOfTheNameMadeOtherwiseThrowsUntilCreate(): void
+    {
+        $id = $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::assertTrue($this->redis->rawCommand('FT.CREATE', $index->name(), 'ON', 'HASH', 'PREFIX', '1', $this->prefix.':hand:', 'SCHEMA', 'user_id', 'TAG'));
+
+        foreach (self::searchesOf($index) as $what => $search) {
             try {
                 $search();
-                self::fail('the search went through');
+                self::fail($what.' answered');
             } catch (StoreException $e) {
-                self::assertStringContainsString('realtime-session:index:create', $e->getMessage());
-                self::assertStringContainsString($index->name(), $e->getMessage());
+                self::assertNotInstanceOf(IndexNotReadyException::class, $e, $what);
+                self::assertSame(\sprintf('The session index "%s" was made otherwise: it indexes other keys than JSON documents; it indexes other keys than this prefix\'s sessions; it leaves out stop words; its field "user_id" reads another value; its field "user_id" splits its values at a separator; its field "user_id" matches regardless of case. No search reads it until the command %s, or SessionIndex::create(), run as the user that loads the function library, makes it anew.', $index->name(), SessionIndex::CREATE_COMMAND), $e->getMessage(), $what);
             }
         }
 
-        self::assertSame([], self::indexesOf($this->redis, $this->prefix), 'a search makes no index');
+        self::assertSame(['FT.INFO', 'FT.INFO', 'FT.INFO'], array_column($spy->commands, 0), 'neither searched nor made');
+
+        self::assertTrue($index->create());
+        self::ready($index);
+        self::assertSame([$id], $index->ids('*'));
+        $spy->close();
+    }
+
+    /**
+     * The search that made the index waits five seconds at most: when the
+     * server is still building it then, as faked here, it throws an
+     * IndexNotReadyException that says how far, and answers no part of the
+     * sessions. Meanwhile it asks every fifty milliseconds or so. The next
+     * search, once the build is done, reads the index.
+     */
+    public function testABuildNotDoneInTimeThrowsThatTheIndexIsBeingBuilt(): void
+    {
+        $id = $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $reads = 0;
+        // more reads than the wait takes; past them the build is done
+        $spy->answer = static function (string $command, mixed $reply) use (&$reads): mixed {
+            return 'FT.INFO' === $command && \is_array($reply) && ++$reads <= 200
+                ? self::fakeInfo($reply, ['indexing' => 1, 'percent_indexed' => '0.425'])
+                : $reply;
+        };
+        $started = hrtime(true);
+
+        $e = self::notReady(static fn (): int => $index->count('@user_id:'.SessionIndex::tag('alice')));
+
+        $waited = (hrtime(true) - $started) / 1_000_000;
+        self::assertSame(\sprintf('The session index "%s" is still being built: the server reports 42%%, the sessions read so far over all keys of database 0. A search waits for it five seconds at most, then throws; try again later.', $index->name()), $e->getMessage());
+        self::assertSame([$index->name(), true, 0.425, 1, null], [$e->name, $e->building, $e->indexed, $e->sessions, $e->buildFailure]);
+        self::assertSame(5_000, self::buildWaitMs(), 'the five seconds the docs name');
+        self::assertGreaterThanOrEqual(self::buildWaitMs(), $waited, 'it waited the whole time');
+        self::assertLessThan(self::buildWaitMs() + 1_000, $waited, 'and not much more');
+        self::assertGreaterThan(self::buildWaitMs() / 100, $reads, 'asking every fifty milliseconds or so');
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO'], self::searchCommands($spy->commands), 'not searched');
+        $spy->answer = null;
+        self::assertSame([$id], $index->ids('@user_id:'.SessionIndex::tag('alice')));
+        $spy->close();
+    }
+
+    /**
+     * The search that made the index throws at once when the server stops
+     * building it, out of memory say, as faked here: an
+     * IndexNotReadyException that is not building, with the server's words
+     * and the sessions read, naming the command that makes the index anew.
+     */
+    public function testABuildTheServerStoppedThrowsForTheSearchThatMadeIt(): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply)
+            ? self::fakeInfo($reply, ['indexing' => 1, 'percent_indexed' => '0.25', 'num_docs' => 7, 'background indexing status' => 'OOM failure'])
+            : $reply;
+        $started = hrtime(true);
+
+        $e = self::notReady(static fn (): int => $index->count('*'));
+
+        self::assertSame(\sprintf('The server stopped building the session index "%s" (OOM failure) after 7 sessions, so every search throws until the command %s, or SessionIndex::create(), run as the user that loads the function library, makes it anew.', $index->name(), SessionIndex::CREATE_COMMAND), $e->getMessage());
+        self::assertSame([false, 0.25, 7, 'OOM failure'], [$e->building, $e->indexed, $e->sessions, $e->buildFailure]);
+        self::assertLessThan(self::buildWaitMs(), (hrtime(true) - $started) / 1_000_000, 'without waiting');
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO'], self::searchCommands($spy->commands), 'not searched');
+        $spy->close();
+    }
+
+    /**
+     * An index whose build the server stopped, as faked here, finds part of
+     * the sessions: every search throws, neither searching nor making it
+     * again, until create() makes it anew.
+     */
+    public function testEverySearchOfAnIndexWhoseBuildStoppedThrowsUntilCreate(): void
+    {
+        $id = $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply)
+            ? self::fakeInfo($reply, ['background indexing status' => 'OOM failure'])
+            : $reply;
+        $spy->commands = [];
+
+        foreach (self::searchesOf($index) as $what => $search) {
+            self::assertFalse(self::notReady($search)->building, $what);
+        }
+
+        self::assertSame(['FT.INFO', 'FT.INFO', 'FT.INFO'], array_column($spy->commands, 0), 'neither searched nor made');
+
+        // create() drops the index it finds stopped, and makes it anew
+        $spy->before = static function (string $command) use ($spy): void {
+            if ('FT.DROPINDEX' === $command) {
+                $spy->answer = null;
+            }
+        };
+        self::assertTrue($index->create());
+        self::ready($index);
+
+        self::assertSame([$id], $index->ids('*'));
+        $spy->close();
+    }
+
+    /**
+     * A user that may make the index but not ask about it, refused for the
+     * index's keys as faked here, searches at once: the search finds the
+     * index missing, makes it, and searches once more without waiting.
+     */
+    public function testASearchThatMayNotAskAboutTheIndexMakesItWithoutWaiting(): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $spy->before = static function (string $command): void {
+            if ('FT.INFO' === $command) {
+                throw new \RedisException('NOPERM User does not have the required permissions to query the index');
+            }
+        };
+        $started = hrtime(true);
+
+        $found = $index->count('*');
+
+        self::assertLessThanOrEqual(1, $found);
+        self::assertLessThan(self::buildWaitMs() / 2, (hrtime(true) - $started) / 1_000_000, 'without waiting');
+        self::assertSame(['FT.INFO', 'FT.SEARCH', 'FT.CREATE', 'FT.SEARCH'], array_column($spy->commands, 0), 'asked about once');
+        $spy->close();
+    }
+
+    /**
+     * Such a user, refused the command as faked here, searches an index there
+     * is without asking how far its build got: the one setup in which a
+     * search during a build answers part of the sessions.
+     */
+    public function testASearchThatMayNotAskAboutTheIndexReadsItAsItIs(): void
+    {
+        $id = $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $spy->before = static function (string $command): void {
+            if ('FT.INFO' === $command) {
+                throw new \RedisException("NOPERM User default has no permissions to run the 'FT.INFO' command");
+            }
+        };
+        $spy->commands = [];
+
+        self::assertSame([$id], $index->ids('*'));
+
+        self::assertSame(['FT.INFO', 'FT.SEARCH'], array_column($spy->commands, 0));
+        $spy->close();
+    }
+
+    /**
+     * @return iterable<string, array{int, list<string>}>
+     */
+    public static function infoFailures(): iterable
+    {
+        yield 'asked before the search' => [1, ['FT.INFO']];
+        yield 'asked after the making' => [2, ['FT.INFO', 'FT.CREATE', 'FT.INFO']];
+    }
+
+    /**
+     * A failure of FT.INFO other than a refusal, here one that quotes a
+     * refusal, fails the search: it may not answer part of the sessions.
+     *
+     * @param list<string> $commands
+     */
+    #[DataProvider('infoFailures')]
+    public function testAnotherFailureToAskAboutTheIndexFailsTheSearch(int $failing, array $commands): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $infos = 0;
+        $spy->before = static function (string $command) use (&$infos, $failing): void {
+            if ('FT.INFO' === $command && $failing === ++$infos) {
+                throw new \RedisException('ERR not the refusal, though it quotes it: NOPERM User does not have the required permissions to query the index');
+            }
+        };
+
+        try {
+            $index->count('*');
+            self::fail('the search answered');
+        } catch (StoreException $e) {
+            self::assertStringContainsString('Redis did not run "FT.INFO"', $e->getMessage());
+        }
+
+        self::assertSame($commands, array_column($spy->commands, 0), 'not searched');
+        $spy->close();
+    }
+
+    /**
+     * Whether the index is there when the search first asks, and the
+     * commands it sends until a later question is refused.
+     *
+     * @return iterable<string, array{bool, list<string>}>
+     */
+    public static function laterRefusals(): iterable
+    {
+        yield 'while it waits for a build' => [true, ['FT.INFO', 'FT.INFO']];
+        yield 'after it made the index' => [false, ['FT.INFO', 'FT.CREATE', 'FT.INFO']];
+    }
+
+    /**
+     * A refusal of FT.INFO after the search's first question, as faked here,
+     * fails the search: only a user refused from the start searches without
+     * asking, and this one was told of a build or made the index.
+     *
+     * @param list<string> $commands
+     */
+    #[DataProvider('laterRefusals')]
+    public function testARefusalAfterTheFirstQuestionFailsTheSearch(bool $there, array $commands): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+
+        if ($there) {
+            self::ready($index);
+        }
+
+        $infos = 0;
+        $spy->before = static function (string $command) use (&$infos): void {
+            if ('FT.INFO' === $command && 2 === ++$infos) {
+                throw new \RedisException('NOPERM User does not have the required permissions to query the index');
+            }
+        };
+        // a build that goes on, for the first question
+        $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply) ? self::fakeInfo($reply, ['indexing' => 1]) : $reply;
+        $spy->commands = [];
+
+        try {
+            $index->count('*');
+            self::fail('the search answered');
+        } catch (StoreException $e) {
+            self::assertNotInstanceOf(IndexNotReadyException::class, $e);
+            self::assertStringContainsString('Redis did not run "FT.INFO"', $e->getMessage());
+        }
+
+        self::assertSame($commands, array_column($spy->commands, 0), 'not searched');
+        $spy->close();
+    }
+
+    /**
+     * @return iterable<string, array{mixed}>
+     */
+    public static function doneValues(): iterable
+    {
+        yield 'a number' => [0];
+        yield 'a number as text' => ['0'];
+    }
+
+    /**
+     * A whole 0, as a number or as text as faked here, says the build is
+     * done: the search asks once and answers.
+     */
+    #[DataProvider('doneValues')]
+    public function testAWhole0SaysTheBuildIsDone(mixed $indexing): void
+    {
+        $id = $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply) ? self::fakeInfo($reply, ['indexing' => $indexing]) : $reply;
+        $spy->commands = [];
+
+        self::assertSame([$id], $index->ids('*'));
+
+        self::assertSame(['FT.INFO', 'FT.SEARCH'], array_column($spy->commands, 0));
+        $spy->close();
+    }
+
+    /**
+     * @return iterable<string, array{\Closure(array<mixed>): mixed, string}>
+     */
+    public static function unreadableInfos(): iterable
+    {
+        yield 'no list' => [static fn (array $reply): mixed => 'OK', 'string'];
+        yield 'no "indexing"' => [static fn (array $reply): mixed => self::renamed($reply, 'indexing'), 'array'];
+        yield '"indexing" not a number' => [static fn (array $reply): mixed => self::fakeInfo($reply, ['indexing' => 'yes']), 'array'];
+        yield '"indexing" below 0' => [static fn (array $reply): mixed => self::fakeInfo($reply, ['indexing' => '-1']), 'array'];
+        yield '"indexing" 0 but not a whole 0' => [static fn (array $reply): mixed => self::fakeInfo($reply, ['indexing' => '0.0']), 'array'];
+        yield '"indexing" a list' => [static fn (array $reply): mixed => self::fakeInfo($reply, ['indexing' => [0]]), 'array'];
+    }
+
+    /**
+     * @return iterable<string, array{mixed}>
+     */
+    public static function readingValues(): iterable
+    {
+        yield 'a number' => [1];
+        yield 'a number as text' => ['3'];
+        yield 'a part above 0' => ['0.5'];
+    }
+
+    /**
+     * Any "indexing" above 0, as faked here, says the build goes on: the
+     * search waits until it reads a whole 0.
+     */
+    #[DataProvider('readingValues')]
+    public function testAnyIndexingAbove0KeepsTheSearchWaiting(mixed $indexing): void
+    {
+        $id = $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $reads = 0;
+        $spy->answer = static function (string $command, mixed $reply) use (&$reads, $indexing): mixed {
+            return 'FT.INFO' === $command && \is_array($reply) && ++$reads <= 3 ? self::fakeInfo($reply, ['indexing' => $indexing]) : $reply;
+        };
+
+        self::assertSame([$id], $index->ids('*'));
+
+        self::assertSame(4, $reads, 'asked until the build was done');
+    }
+
+    /**
+     * An FT.INFO reply that does not say whether the build is done, as faked
+     * here, fails the search, after the making and before a search of the
+     * index there is alike: it may not answer part of the sessions.
+     *
+     * @param \Closure(array<mixed>): mixed $change
+     */
+    #[DataProvider('unreadableInfos')]
+    public function testAnInfoReplyThatCannotBeReadFailsTheSearch(\Closure $change, string $type): void
+    {
+        $this->liveId(['user_id' => 'alice']);
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply) ? $change($reply) : $reply;
+
+        // made by the first, there for the second
+        for ($i = 0; $i < 2; ++$i) {
+            try {
+                $index->count('*');
+                self::fail('the search answered');
+            } catch (StoreException $e) {
+                self::assertSame('The reply of "FT.INFO" cannot be read: '.$type, $e->getMessage());
+            }
+        }
+
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO', 'FT.INFO'], array_column($spy->commands, 0), 'never searched');
+        $spy->close();
     }
 
     /**
      * The fields mark the index's name: other fields make another index,
-     * which create() makes beside the one there is; a search of the new
-     * fields fails until then, and dropOthers() drops the old one.
+     * which the first search of them makes beside the one there is and
+     * create() then finds made. The old index stays, and serves on, until
+     * dropOthers() drops it.
      */
-    public function testOtherFieldsMakeAnotherIndexThatCreateMakes(): void
+    public function testOtherFieldsMakeAnotherIndexBesideTheOneThere(): void
     {
         $id = $this->liveId(['user_id' => 'alice', 'visits' => 3]);
         $old = $this->index(['user_id' => IndexField::tag('user_id')]);
@@ -737,19 +1456,13 @@ final class SessionIndexTest extends IndexTestCase
         self::assertFalse($status->exists);
         self::assertSame([$old->name()], $status->others);
 
-        try {
-            $new->count('*');
-            self::fail('the search of other fields went through');
-        } catch (StoreException $e) {
-            self::assertStringContainsString('realtime-session:index:create', $e->getMessage());
-        }
+        self::assertSame([$id], $new->ids('@visits:'.SessionIndex::range(3, 3)), 'the search made the index of its fields');
 
-        self::assertTrue($new->create());
-        $status = self::built($new);
+        $status = $new->status();
         self::assertTrue($status->isReady());
-        self::assertSame([$old->name()], $status->others);
-        self::assertSame(1, $old->count('*'), 'the old index stays until dropOthers()');
-        self::assertSame([$id], $new->ids('@visits:'.SessionIndex::range(3, 3)));
+        self::assertSame([$old->name()], $status->others, 'the old index stays');
+        self::assertSame(1, $old->count('*'), 'and serves on');
+        self::assertFalse($new->create(), 'create() finds the index made');
 
         self::assertSame([$old->name()], $new->dropOthers());
 
@@ -804,48 +1517,173 @@ final class SessionIndexTest extends IndexTestCase
 
     /**
      * Each difference status() reports, against an index of the name made
-     * as configured but for one part; none for an index made as configured.
+     * as configured but for one part: every option FT.INFO shows that this
+     * package does not set. None for an index made as configured, nor for
+     * the options FT.INFO shows as it shows the configured index.
      *
-     * @return iterable<string, array{list<string>, string|null}>
+     * @return iterable<string, array{list<string>, list<string>}>
      */
     public static function differences(): iterable
     {
-        yield 'as configured' => [['NONE'], null];
-        yield 'a hash index' => [['ON', 'HASH'], 'it indexes other keys than JSON documents'];
-        yield 'a filter on the key' => [['FILTER', '!contains(@__key, ":moving")'], 'it leaves out keys by a filter'];
-        yield 'a text in place of a tag' => [['TYPE', 'user_id', 'TEXT'], 'its field "user_id" is no tag field'];
-        yield 'a stemmed text' => [['TYPE', 'note', 'TEXT'], 'its field "note" matches word stems'];
-        yield 'a field missing' => [['DROP', 'note'], 'it has no field "note"'];
-        yield 'sortable where it is not' => [['SORTABLE', 'note'], 'its field "note" is sortable'];
+        yield 'as configured' => [['NONE'], []];
+        // FT.INFO shows these as it shows the configured index
+        yield 'a phonetic text' => [['FIELD', 'note', 'TEXT', 'NOSTEM', 'PHONETIC', 'dm:en'], []];
+        yield 'a text of weight 1' => [['FIELD', 'note', 'TEXT', 'NOSTEM', 'WEIGHT', '1'], []];
+        yield 'a sortable tag as stored' => [['FIELD', 'roles', 'TAG', 'CASESENSITIVE', 'SORTABLE', 'UNF'], []];
+        yield 'a sortable text as stored' => [['FIELD', 'name', 'TEXT', 'NOSTEM', 'SORTABLE', 'UNF'], []];
+        yield 'a sortable number as stored' => [['FIELD', 'visits', 'NUMERIC', 'SORTABLE', 'UNF'], []];
+        yield 'no first read of the keys' => [['HEAD', 'SKIPINITIALSCAN'], []];
+        yield 'the default language' => [['HEAD', 'LANGUAGE', 'english'], []];
+        yield 'the default score' => [['HEAD', 'SCORE', '1'], []];
+        yield 'an expiry' => [['HEAD', 'TEMPORARY', '3600'], []];
+        // the index
+        yield 'a hash index' => [['ON', 'HASH'], [
+            'it indexes other keys than JSON documents',
+            'its field "user_id" splits its values at a separator',
+            'its field "roles" splits its values at a separator',
+            // a sortable text of a hash is stored normalised
+            'its field "name" lacks the option UNF',
+        ]];
+        yield 'a second prefix' => [['PREFIX', 'other:'], ['it indexes other keys than this prefix\'s sessions']];
+        yield 'a filter on the key' => [['HEAD', 'FILTER', '!contains(@__key, ":moving")'], ['it leaves out keys by a filter']];
+        yield 'another language' => [['HEAD', 'LANGUAGE', 'chinese'], ['it has the option LANGUAGE']];
+        yield 'another score' => [['HEAD', 'SCORE', '0.5'], ['it has the option SCORE']];
+        yield 'a language field' => [['HEAD', 'LANGUAGE_FIELD', '$.lang'], ['it has the option LANGUAGE_FIELD']];
+        yield 'a score field' => [['HEAD', 'SCORE_FIELD', '$.score'], ['it has the option SCORE_FIELD']];
+        yield 'a payload field' => [['HEAD', 'PAYLOAD_FIELD', '$.payload'], ['it has the option PAYLOAD_FIELD']];
+        yield 'every key' => [['HEAD', 'INDEXALL', 'ENABLE'], ['it has the option INDEXALL']];
+        yield 'more text fields' => [['HEAD', 'MAXTEXTFIELDS'], ['it has the option MAXTEXTFIELDS']];
+        yield 'no offsets' => [['HEAD', 'NOOFFSETS'], ['it has the option NOOFFSETS', 'it has the option NOHL']];
+        yield 'no highlights' => [['HEAD', 'NOHL'], ['it has the option NOHL']];
+        yield 'no fields' => [['HEAD', 'NOFIELDS'], ['it has the option NOFIELDS']];
+        yield 'no frequencies' => [['HEAD', 'NOFREQS'], ['it has the option NOFREQS']];
+        yield 'the default stop words' => [['STOPWORDS'], ['it leaves out stop words']];
+        yield 'stop words of its own' => [['STOPWORDS', 'STOPWORDS', '1', 'the'], ['it leaves out stop words']];
+        // the fields
+        yield 'another value' => [['PATH', 'user_id', '$["_sf2_attributes"]["user"]'], ['its field "user_id" reads another value']];
+        yield 'a field missing' => [['DROP', 'note'], ['it has no field "note"']];
+        yield 'a text in place of a tag' => [['FIELD', 'user_id', 'TEXT'], ['its field "user_id" is no tag field']];
+        yield 'sortable where it is not' => [['FIELD', 'note', 'TEXT', 'NOSTEM', 'SORTABLE'], ['its field "note" is sortable']];
+        yield 'not sortable where it is' => [['FIELD', 'visits', 'NUMERIC'], ['its field "visits" is not sortable']];
+        yield 'a tag split at semicolons' => [['FIELD', 'user_id', 'TAG', 'SEPARATOR', ';', 'CASESENSITIVE'], ['its field "user_id" splits its values at a separator']];
+        yield 'a tag split at commas' => [['FIELD', 'user_id', 'TAG', 'SEPARATOR', ',', 'CASESENSITIVE'], ['its field "user_id" splits its values at a separator']];
+        yield 'a tag of any case' => [['FIELD', 'user_id', 'TAG'], ['its field "user_id" matches regardless of case']];
+        yield 'a tag with a suffix trie' => [['FIELD', 'user_id', 'TAG', 'CASESENSITIVE', 'WITHSUFFIXTRIE'], ['its field "user_id" has the option WITHSUFFIXTRIE']];
+        yield 'a tag of empty values' => [['FIELD', 'user_id', 'TAG', 'CASESENSITIVE', 'INDEXEMPTY'], ['its field "user_id" has the option INDEXEMPTY']];
+        yield 'a tag of missing values' => [['FIELD', 'user_id', 'TAG', 'CASESENSITIVE', 'INDEXMISSING'], ['its field "user_id" has the option INDEXMISSING']];
+        yield 'a tag not searchable' => [['FIELD', 'roles', 'TAG', 'CASESENSITIVE', 'SORTABLE', 'NOINDEX'], ['its field "roles" is not searchable']];
+        yield 'a stemmed text' => [['FIELD', 'note', 'TEXT'], ['its field "note" matches word stems']];
+        yield 'a heavier text' => [['FIELD', 'note', 'TEXT', 'NOSTEM', 'WEIGHT', '5'], ['its field "note" weighs its words otherwise']];
+        yield 'a text with a suffix trie' => [['FIELD', 'note', 'TEXT', 'NOSTEM', 'WITHSUFFIXTRIE'], ['its field "note" has the option WITHSUFFIXTRIE']];
+        yield 'a text of empty values' => [['FIELD', 'note', 'TEXT', 'NOSTEM', 'INDEXEMPTY'], ['its field "note" has the option INDEXEMPTY']];
+        yield 'a text of missing values' => [['FIELD', 'note', 'TEXT', 'NOSTEM', 'INDEXMISSING'], ['its field "note" has the option INDEXMISSING']];
+        yield 'a text not searchable' => [['FIELD', 'name', 'TEXT', 'NOSTEM', 'SORTABLE', 'NOINDEX'], ['its field "name" is not searchable']];
+        yield 'a number of missing values' => [['FIELD', 'visits', 'NUMERIC', 'INDEXMISSING', 'SORTABLE'], ['its field "visits" has the option INDEXMISSING']];
+        yield 'a number not searchable' => [['FIELD', 'visits', 'NUMERIC', 'SORTABLE', 'NOINDEX'], ['its field "visits" is not searchable']];
     }
 
     /**
      * @param list<string> $change
+     * @param list<string> $differences
      */
     #[DataProvider('differences')]
-    public function testStatusSaysHowTheIndexOfTheNameDiffers(array $change, ?string $difference): void
+    public function testStatusSaysHowTheIndexOfTheNameDiffers(array $change, array $differences): void
     {
-        $index = $this->index(['user_id' => IndexField::tag('user_id'), 'note' => IndexField::text('note')]);
+        $index = $this->index([
+            'user_id' => IndexField::tag('user_id'),
+            'note' => IndexField::text('note'),
+            'roles' => IndexField::tag('roles', true),
+            'name' => IndexField::text('name', true),
+            'visits' => IndexField::numeric('visits', true),
+        ]);
+        // each field's type and options as FT.CREATE makes it here
         $fields = [
-            'user_id' => ['$["_sf2_attributes"]["user_id"]', 'AS', 'user_id', 'TAG', 'CASESENSITIVE'],
-            'note' => ['$["_sf2_attributes"]["note"]', 'AS', 'note', 'TEXT', 'NOSTEM'],
+            'user_id' => ['TAG', 'CASESENSITIVE'],
+            'note' => ['TEXT', 'NOSTEM'],
+            'roles' => ['TAG', 'CASESENSITIVE', 'SORTABLE'],
+            'name' => ['TEXT', 'NOSTEM', 'SORTABLE'],
+            'visits' => ['NUMERIC', 'SORTABLE'],
         ];
+        $paths = [];
+
+        foreach (array_keys($fields) as $alias) {
+            $paths[$alias] = '$["_sf2_attributes"]["'.$alias.'"]';
+        }
+
         $on = 'JSON';
-        $filter = [];
+        $prefixes = [$this->prefix.':{'];
+        $head = [];
+        $stopwords = ['STOPWORDS', '0'];
 
         match ($change[0]) {
             'ON' => $on = $change[1],
-            'FILTER' => $filter = $change,
-            'TYPE' => $fields[$change[1]] = [$fields[$change[1]][0], 'AS', $change[1], $change[2]],
+            'PREFIX' => $prefixes[] = $this->prefix.':'.$change[1],
+            'HEAD' => $head = \array_slice($change, 1),
+            'STOPWORDS' => $stopwords = \array_slice($change, 1),
+            'PATH' => $paths[$change[1]] = $change[2],
+            'FIELD' => $fields[$change[1]] = \array_slice($change, 2),
             'DROP' => $fields = array_diff_key($fields, [$change[1] => true]),
-            'SORTABLE' => $fields[$change[1]][] = 'SORTABLE',
             'NONE' => null,
             default => self::fail('no such change'),
         };
 
-        $this->redis->rawCommand('FT.CREATE', $index->name(), 'ON', $on, 'PREFIX', '1', $this->prefix.':{', ...$filter, ...['STOPWORDS', '0', 'SCHEMA'], ...array_merge(...array_values($fields)));
+        $schema = [];
 
-        self::assertSame(null === $difference ? [] : [$difference], $index->status()->differences);
+        foreach ($fields as $alias => $options) {
+            array_push($schema, $paths[$alias], 'AS', $alias, ...$options);
+        }
+
+        self::assertTrue($this->redis->rawCommand('FT.CREATE', $index->name(), 'ON', $on, 'PREFIX', (string) \count($prefixes), ...$prefixes, ...$head, ...$stopwords, ...['SCHEMA'], ...$schema));
+
+        self::assertSame($differences, $index->status()->differences);
+    }
+
+    /**
+     * A setting or an option FT.INFO shows that this package does not know,
+     * as a later server may show one, is a difference too, named only when
+     * it reads as a name; so is a tag field shown without its separator.
+     */
+    public function testAnOptionThisPackageDoesNotKnowIsADifference(): void
+    {
+        $spy = Connection::connect(new SpyRedis());
+        $index = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($spy, $this->prefix, 60));
+        self::ready($index);
+        $spy->answer = static function (string $command, mixed $reply): mixed {
+            if ('FT.INFO' !== $command || !\is_array($reply)) {
+                return $reply;
+            }
+
+            foreach ($reply as $at => $part) {
+                $value = $reply[$at + 1] ?? null;
+
+                if ('index_definition' === $part && \is_array($value)) {
+                    $reply[$at + 1] = [...$value, 'new_setting', 'on', 'a setting with spaces', 'on', ['a list'], 'on'];
+                } elseif ('index_options' === $part) {
+                    $reply[$at + 1] = ['new_flag', 'an option with spaces'];
+                } elseif ('attributes' === $part && \is_array($value) && \is_array($value[0] ?? null)) {
+                    $attribute = $value[0];
+                    $separator = array_search('SEPARATOR', $attribute, true);
+                    self::assertIsInt($separator);
+                    array_splice($attribute, $separator, 2);
+                    $value[0] = [...$attribute, 'NEW_OPTION', ['a list']];
+                    $reply[$at + 1] = $value;
+                }
+            }
+
+            return $reply;
+        };
+
+        self::assertSame([
+            'it has the option NEW_SETTING',
+            'it has an option this package does not set',
+            'it has an option this package does not set',
+            'it has the option NEW_FLAG',
+            'it has an option this package does not set',
+            'its field "user_id" splits its values at a separator',
+            'its field "user_id" has the option NEW_OPTION',
+            'its field "user_id" has an option this package does not set',
+        ], $index->status()->differences);
+        $spy->close();
     }
 
     public function testDropDropsEveryIndexOfTheNameAndKeepsTheSessions(): void
@@ -1218,8 +2056,10 @@ final class SessionIndexTest extends IndexTestCase
         $other = Connection::connect();
         $other->select(1);
         $elsewhere = $this->index(['user_id' => IndexField::tag('user_id')], store: new RedisJsonSessionStore($other, $this->prefix, 60));
+        // missing on the server: a search there makes none either
+        $missing = $this->index(['user_id' => IndexField::text('user_id')], store: new RedisJsonSessionStore($other, $this->prefix, 60));
 
-        foreach ([static fn (): int => $elsewhere->count('*'), static fn (): bool => $elsewhere->create(), static fn (): mixed => $elsewhere->status()] as $call) {
+        foreach ([static fn (): int => $elsewhere->count('*'), static fn (): bool => $elsewhere->create(), static fn (): mixed => $elsewhere->status(), static fn (): array => $missing->ids('*')] as $call) {
             try {
                 $call();
                 self::fail('the call went through on database 1');
@@ -1229,6 +2069,7 @@ final class SessionIndexTest extends IndexTestCase
         }
 
         self::assertSame([$id], $index->ids('*'));
+        self::assertSame([$index->name()], self::indexesOf($this->redis, $this->prefix));
         $other->close();
     }
 
@@ -1391,6 +2232,79 @@ final class SessionIndexTest extends IndexTestCase
         ksort($found);
 
         return $found;
+    }
+
+    /**
+     * A page's total and the ids of its hits.
+     *
+     * @return array{int, list<string>}
+     */
+    private static function totalAndIds(SearchResult $page): array
+    {
+        return [$page->total, array_map(static fn (SessionHit $hit): string => $hit->id, $page->hits)];
+    }
+
+    /**
+     * What the call of this name answers when it finds every session planted:
+     * the total, and the last of them by their visits.
+     *
+     * @param list<string> $ids
+     */
+    private static function lastOfAll(string $method, array $ids): mixed
+    {
+        $last = $ids[\count($ids) - 1];
+
+        return match ($method) {
+            'count' => \count($ids),
+            'search' => [\count($ids), [$last]],
+            default => [$last],
+        };
+    }
+
+    /**
+     * The call of this name for the last of so many sessions by their visits.
+     */
+    private static function lastPage(SessionIndex $index, string $method, int $total): mixed
+    {
+        return match ($method) {
+            'count' => $index->count('*'),
+            'search' => self::totalAndIds($index->search('*', 1, $total - 1, 'visits')),
+            default => $index->ids('*', 1, $total - 1, 'visits'),
+        };
+    }
+
+    /**
+     * Each search of every session, by its name.
+     *
+     * @return array<string, \Closure(): mixed>
+     */
+    private static function searchesOf(SessionIndex $index): array
+    {
+        return [
+            'count' => static fn (): mixed => $index->count('*'),
+            'search' => static fn (): mixed => $index->search('*'),
+            'ids' => static fn (): mixed => $index->ids('*'),
+        ];
+    }
+
+    /**
+     * FT.INFO's reply with this name changed, so that it holds no value of it.
+     *
+     * @param array<mixed> $reply
+     *
+     * @return array<mixed>
+     */
+    private static function renamed(array $reply, string $name): array
+    {
+        foreach ($reply as $i => $value) {
+            if ($name === $value) {
+                $reply[$i] = $name.' renamed';
+            }
+        }
+
+        self::assertNotContains($name, $reply);
+
+        return $reply;
     }
 
     private function serverTime(): int

@@ -294,7 +294,7 @@ realtime_session:
 
 `user_id` reads the attribute of that name, as a tag, a value matched whole; `last_used` is the time of the session's last write or touch, which the store keeps itself. A field is a tag, a text or a number, and its path may lead into an attribute: [docs/search.md](docs/search.md).
 
-The index is made at deploy, after the function library and by the same user, with the rights in [docs/server.md](docs/server.md#searching-sessions). It reads the sessions there are, and the command waits until it has:
+The index makes itself at the first search where the application's Redis user may run `FT.CREATE`: an unrestricted user, or one given `+ft.create` on a server of this application alone. On a server several applications share, the application's user gets the rights in [docs/server.md](docs/server.md#searching-sessions), without `FT.CREATE`, which there would let it delete other applications' data, and the deploy below makes the index, again after a flush or a restart without persistence. A search answers only from an index the server has built: while the server builds it, a search waits five seconds at most and then throws an `IndexNotReadyException`. A deploy builds it before traffic, after the function library and by the same user, waits as long as that takes, and drops the index of earlier fields:
 
 ```
 bin/console realtime-session:index:create --dsn="redis://session-functions:functions-secret@redis:6379"
@@ -332,7 +332,7 @@ while ([] !== $ids = $index->ids($query, limit: 100)) {
 $index->count($query);                                    // 0
 ```
 
-`search()` and `ids()` answer one page, 10 hits by default, so the ids are asked for again until none is left: a user signed in on more browsers than one page holds loses them all.
+`search()` and `ids()` answer one page, 10 hits by default, so the ids are asked for again until none is left: a user signed in on more browsers than one page holds loses them all. While the server builds the index, each call waits five seconds at most and then throws, so the loop never stops early on sessions the build has not reached yet; run it again later.
 
 More fields take more kinds of query. With these, a field of the `Money` of [Objects](#objects) among them:
 
@@ -369,7 +369,7 @@ Every type of field and query, each with what it finds, runs in [examples/find-s
 - A session whose value has another type than its field, a number in a tag field say, is left out of the index until the value changes; `realtime-session:index:status` counts these.
 - Ending a session signs its browser out, but a remember-me cookie signs it in again; Symfony ends those itself, on a changed password say.
 - RediSearch indexes database 0 only. On a Redis Cluster the index covers every node.
-- After the fields change, a search fails with a `StoreException` naming the command until the index is made again at deploy.
+- A search that finds the index missing, after a flush of any database, a restart without persistence or a change of the fields, makes it, twice at most, and searches once it is built, where its Redis user may run `FT.CREATE`. A user that may not, as on a server several applications share, gets a `StoreException` naming `realtime-session:index:create`, which makes it. While the server builds the index, for that search or anyone else, a search waits five seconds at most in all and then throws an `IndexNotReadyException`, a `StoreException` that says how far the build got; once the server stopped a build, every search throws it until `realtime-session:index:create` has run. Every search of an index of its name made otherwise throws a `StoreException` naming that command too.
 
 ## How it works
 
@@ -427,7 +427,8 @@ REDIS_DSN=redis://127.0.0.1:6379 REDIS_CLUSTER_DSN=127.0.0.1:7000,127.0.0.1:7001
 ```
 
 - `REDIS_DSN` is a Redis 8.10 or later server; the tests write keys under prefixes of their own and delete them, and flush nothing. Some delete the function library of this version, which a store loads again at its next call when its user may load functions; do not point the tests at a server whose applications cannot load the library themselves.
-- `REDIS_ADMIN_DSN` is a server no one else uses: the tests that change its memory limit or its function libraries run there.
+- `REDIS_ADMIN_DSN` is a server no one else uses: the tests that change its memory limit, its users or its function libraries run there, and two flush its database 0, which they skip while it holds a key or a search index that is not the tests' own.
+- Both servers hold few other keys in database 0: the tests of the index build it over tens of thousands of sessions, and a build reads every key there. Beside about 100 000 other keys it takes longer than the five seconds a search waits, and those tests fail.
 - `REDIS_CLUSTER_DSN` lists the seeds of a Redis Cluster, for the group `cluster`; the application's tests of that group open `REDIS_DSN` as well.
 
 A test whose server is not set or does not answer is skipped, and so is a test of the session index on a server without the search module or on a database other than 0; `--fail-on-skipped` makes that a failure. Two tests read the ACL log and skip on a phpredis build that cannot; drop `--fail-on-skipped` there. The first command leaves out the group `symfony-8.3`, as CI does on Symfony 8.2, where its tests skip; on Symfony 8.3 or later, drop `--exclude-group symfony-8.3` to run them.

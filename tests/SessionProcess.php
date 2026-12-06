@@ -77,10 +77,11 @@ final class SessionProcess
      */
     public function result(float $timeout = 30.0): array
     {
-        $deadline = microtime(true) + $timeout;
+        // the monotonic clock: a step of the wall clock cuts no wait short
+        $deadline = hrtime(true) + (int) ($timeout * 1e9);
 
         while (proc_get_status($this->handle)['running']) {
-            if (microtime(true) > $deadline) {
+            if (hrtime(true) > $deadline) {
                 $this->stop();
 
                 throw new \RuntimeException('The fixture did not end in time.');

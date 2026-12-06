@@ -45,11 +45,19 @@ declare(strict_types=1);
  *   php client.php kill <prefix> <id> <lockTtlMs> <channel> <client name> <delayMs>
  *       once someone listens on the channel and delayMs passed, closes
  *       every connection of that name from the server's side
+ *   php client.php count <prefix> <id> <lockTtlMs> <tag field> <startAtMs> <times> <gapMs>
+ *       from the moment startAtMs, in Unix milliseconds, counts every
+ *       session that many times, gapMs apart, with an index of the tag
+ *       field; prints each count, or "building" or "stopped" for an
+ *       IndexNotReadyException
  *
  * With RS_FIXTURE_CLIENT=cluster in its environment it is a client of the
  * cluster of REDIS_CLUSTER_DSN, and a waiter of its own polls.
  */
 
+use Artigo\Session\Search\IndexField;
+use Artigo\Session\Search\IndexNotReadyException;
+use Artigo\Session\Search\SessionIndex;
 use Artigo\Session\Store\RedisJsonSessionStore;
 use Artigo\Session\Tests\Connection;
 
@@ -78,9 +86,10 @@ $path = static function (string $json): array {
 
 // whether someone listens on the channel within five seconds
 $listener = static function (string $channel) use ($redis): bool {
-    $deadline = microtime(true) + 5;
+    // the monotonic clock: a step of the wall clock cuts no wait short
+    $deadline = hrtime(true) + 5 * 1_000_000_000;
 
-    while (microtime(true) < $deadline) {
+    while (hrtime(true) < $deadline) {
         // [channel, number of subscribers]
         $reply = $redis->rawCommand('PUBSUB', 'NUMSUB', $channel);
 
@@ -137,10 +146,10 @@ $result = match ($mode) {
     'get' => (static function () use ($store, $raise, $path, $id, $arguments): array {
         $session = $store('1' === ($arguments[6] ?? '1'));
         $raise('reading');
-        $startedAt = microtime(true);
+        $startedAt = hrtime(true);
         $value = $session->get($id, $path($arguments[5] ?? '[]'));
 
-        return ['value' => $value, 'ms' => (microtime(true) - $startedAt) * 1000];
+        return ['value' => $value, 'ms' => (hrtime(true) - $startedAt) / 1e6];
     })(),
     'write' => (static function () use ($store, $id, $arguments): array {
         $session = $store();
@@ -156,10 +165,10 @@ $result = match ($mode) {
     'touch' => (static function () use ($store, $raise, $id): array {
         $session = $store();
         $raise('touching');
-        $startedAt = microtime(true);
+        $startedAt = hrtime(true);
         $state = $session->touch($id)->state;
 
-        return ['state' => $state->name, 'ms' => (microtime(true) - $startedAt) * 1000];
+        return ['state' => $state->name, 'ms' => (hrtime(true) - $startedAt) / 1e6];
     })(),
     'increment' => (static function () use ($store, $id, $arguments): array {
         $session = $store();
@@ -188,10 +197,11 @@ $result = match ($mode) {
     })(),
     'publish' => (static function () use ($redis, $arguments): array {
         usleep(1000 * (int) ($arguments[6] ?? 0));
-        $deadline = microtime(true) + 5;
+        // the monotonic clock: a step of the wall clock cuts no wait short
+        $deadline = hrtime(true) + 5 * 1_000_000_000;
         $received = 0;
 
-        while (microtime(true) < $deadline) {
+        while (hrtime(true) < $deadline) {
             $received = $redis->publish($arguments[5] ?? '', '1');
 
             if (is_int($received) && $received > 0) {
@@ -255,6 +265,25 @@ $result = match ($mode) {
         }
 
         return ['listening' => $listening, 'killed' => $killed];
+    })(),
+    'count' => (static function () use ($store, $arguments): array {
+        $field = $arguments[5] ?? 'user_id';
+        $index = new SessionIndex($store(false), [$field => IndexField::tag($field)]);
+        $wait = (int) ($arguments[6] ?? 0) - (int) floor(microtime(true) * 1000);
+        usleep(1000 * max(0, $wait));
+        $answers = [];
+
+        for ($i = 0, $times = (int) ($arguments[7] ?? 1); $i < $times; ++$i) {
+            try {
+                $answers[] = $index->count('*');
+            } catch (IndexNotReadyException $e) {
+                $answers[] = $e->building ? 'building' : 'stopped';
+            }
+
+            usleep(1000 * (int) ($arguments[8] ?? 0));
+        }
+
+        return ['answers' => $answers];
     })(),
     default => ['error' => 'unknown mode'],
 };

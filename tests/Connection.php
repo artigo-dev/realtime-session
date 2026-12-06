@@ -23,8 +23,8 @@ use PHPUnit\Framework\Assert;
  *                      the cluster tests skip without it
  *   REDIS_ADMIN_DSN    a Redis 8.10 or later node no one else uses,
  *                      redis://host[:port], whose memory limit, users and
- *                      libraries the tests change; those tests skip
- *                      without it
+ *                      libraries the tests change and whose database 0
+ *                      one of them flushes; those tests skip without it
  */
 final class Connection
 {

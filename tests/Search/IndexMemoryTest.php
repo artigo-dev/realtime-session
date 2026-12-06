@@ -126,9 +126,73 @@ final class IndexMemoryTest extends TestCase
     }
 
     /**
+     * A search that makes the index on a server that runs out of memory while
+     * it builds it throws, and answers no part of the sessions. The index
+     * stays as the server left it, with part of the sessions: every later
+     * search throws too, neither searching nor making it again, until
+     * create() makes it anew once the server has room.
+     */
+    public function testASearchWhoseBuildRunsOutOfMemoryThrowsAndLeavesTheIndex(): void
+    {
+        $this->writeSessions();
+        $spy = Connection::openAdmin(new SpyRedis());
+        $index = new SessionIndex(new RedisJsonSessionStore($spy, $this->prefix, 60), ['user_id' => IndexField::tag('user_id'), 'note' => IndexField::text('note')]);
+        $settings = $this->settings('maxmemory*');
+        // as in the build of create above
+        $spy->before = function (string $command) use ($spy): void {
+            if ('FT.CREATE' === $command) {
+                $spy->before = null;
+                $memory = $this->admin->info('memory');
+                self::assertIsArray($memory);
+                $used = $memory['used_memory'] ?? null;
+                self::assertIsNumeric($used);
+                $this->admin->config('SET', 'maxmemory', (string) ((int) $used + self::ROOM_BYTES));
+            }
+        };
+
+        try {
+            $this->admin->config('SET', 'maxmemory-policy', 'noeviction');
+
+            $e = IndexTestCase::notReady(static fn (): int => $index->count('*'));
+            self::assertNull($spy->before, 'the limit was set');
+        } finally {
+            foreach (['maxmemory', 'maxmemory-policy'] as $name) {
+                self::assertIsString($settings[$name] ?? null);
+                $this->admin->config('SET', $name, $settings[$name]);
+            }
+        }
+
+        self::assertSame(\sprintf('The server stopped building the session index "%s" (OOM failure) after %d sessions, so every search throws until the command %s, or SessionIndex::create(), run as the user that loads the function library, makes it anew.', $index->name(), $e->sessions, SessionIndex::CREATE_COMMAND), $e->getMessage());
+        self::assertSame([false, 'OOM failure'], [$e->building, $e->buildFailure]);
+        self::assertLessThan(self::SESSIONS, $e->sessions);
+        self::assertSame(['FT.INFO', 'FT.CREATE', 'FT.INFO'], IndexTestCase::searchCommands($spy->commands), 'not searched');
+        $spy->commands = [];
+
+        // with room again, the build stays stopped
+        foreach (['count' => static fn (): int => $index->count('*'), 'ids' => static fn (): array => $index->ids('*'), 'search' => static fn (): mixed => $index->search('*')] as $call => $search) {
+            $later = IndexTestCase::notReady($search);
+            self::assertSame([false, $e->sessions], [$later->building, $later->sessions], $call);
+        }
+
+        self::assertSame(['FT.INFO', 'FT.INFO', 'FT.INFO'], array_column($spy->commands, 0), 'neither searched nor made');
+        self::assertSame('OOM failure', $index->status()->buildFailure);
+        self::assertSame([$index->name()], IndexTestCase::indexesOf($this->admin, $this->prefix));
+
+        self::assertTrue($index->create());
+        while ($index->status()->building) {
+            usleep(5_000);
+        }
+
+        self::assertSame(self::SESSIONS, $index->count('*'));
+        $spy->close();
+    }
+
+    /**
      * A server past its memory limit answers a search with no hits under
      * search-on-oom "return", its default, and nothing says so; under "fail",
-     * as the docs ask for, the search throws.
+     * as the docs ask for, the search throws. A missing index it does not
+     * make: the search throws that the server is full, either way, and names
+     * no command, which would fail the same way.
      */
     public function testASearchOfAFullServerThrowsUnderTheFailSetting(): void
     {
@@ -167,6 +231,23 @@ final class IndexMemoryTest extends TestCase
                     self::assertStringContainsString('SEARCH_OOM', $e->getMessage(), $call);
                 }
             }
+
+            $missing = new SessionIndex($store, ['user_id' => IndexField::text('user_id')]);
+
+            foreach (['fail', 'return'] as $setting) {
+                $this->admin->config('SET', 'search-on-oom', $setting);
+
+                try {
+                    $missing->count('*');
+                    self::fail('the search of a missing index answered');
+                } catch (StoreException $e) {
+                    self::assertStringContainsString('is missing, and Redis is out of memory, so it did not make it (OOM ', $e->getMessage(), $setting);
+                    self::assertStringContainsString('once the server has room, the next search makes it', $e->getMessage(), $setting);
+                    self::assertStringNotContainsString(SessionIndex::CREATE_COMMAND, $e->getMessage(), $setting);
+                }
+            }
+
+            self::assertSame([$index->name()], IndexTestCase::indexesOf($this->admin, $this->prefix));
         } finally {
             foreach (['maxmemory', 'maxmemory-policy', 'search-on-oom'] as $name) {
                 self::assertIsString($settings[$name] ?? null);
@@ -175,6 +256,54 @@ final class IndexMemoryTest extends TestCase
         }
 
         self::assertSame(3, $index->count($query), 'with room, every session is found again');
+    }
+
+    /**
+     * A server that fills between the search that finds the index missing
+     * and its making refuses FT.CREATE: the search throws that the server is
+     * full, with its words, and names no command.
+     */
+    public function testAMakingTheServerRefusesFailsTheSearch(): void
+    {
+        $store = new RedisJsonSessionStore($this->admin, $this->prefix, 60);
+        $store->set(bin2hex(random_bytes(16)), ['_sf2_attributes', 'user_id'], 'alice');
+        $spy = Connection::openAdmin(new SpyRedis());
+        $index = new SessionIndex(new RedisJsonSessionStore($spy, $this->prefix, 60), ['user_id' => IndexField::tag('user_id')]);
+        $settings = $this->settings('maxmemory*');
+        $spy->before = function (string $command) use ($spy): void {
+            if ('FT.CREATE' === $command) {
+                $spy->before = null;
+                $memory = $this->admin->info('memory');
+                self::assertIsArray($memory);
+                $used = $memory['used_memory'] ?? null;
+                self::assertIsNumeric($used);
+                $this->admin->config('SET', 'maxmemory', (string) intdiv((int) $used, 2));
+            }
+        };
+
+        try {
+            $this->admin->config('SET', 'maxmemory-policy', 'noeviction');
+
+            try {
+                $index->count('*');
+                self::fail('the index was made');
+            } catch (StoreException $e) {
+                self::assertSame(\sprintf('The session index "%s" is missing, and Redis is out of memory, so it did not make it (OOM command not allowed when used memory > \'maxmemory\'.): once the server has room, the next search makes it.', $index->name()), $e->getMessage());
+                self::assertInstanceOf(\RedisException::class, $e->getPrevious(), 'the client threw');
+            }
+
+            self::assertNull($spy->before, 'the limit was set');
+        } finally {
+            foreach (['maxmemory', 'maxmemory-policy'] as $name) {
+                self::assertIsString($settings[$name] ?? null);
+                $this->admin->config('SET', $name, $settings[$name]);
+            }
+        }
+
+        self::assertSame(['FT.INFO', 'FT.CREATE'], IndexTestCase::searchCommands($spy->commands));
+        self::assertSame([], IndexTestCase::indexesOf($this->admin, $this->prefix));
+        self::assertSame(1, $index->count('*'), 'with room, the next search makes it');
+        $spy->close();
     }
 
     /**

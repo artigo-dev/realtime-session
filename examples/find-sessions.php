@@ -159,7 +159,7 @@ try {
         $names[$session->getId()] = $name;
     }
 
-    // at deploy: the server reads the sessions there are in the background
+    // at deploy: the server reads every key of database 0 in the background
     $index->create();
 
     while (($status = $index->status())->building) {

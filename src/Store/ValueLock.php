@@ -299,7 +299,8 @@ final class ValueLock
             return null;
         }
 
-        return max(0, $ttl);
+        // a lock in its last millisecond answers 0, one without an expiry -1
+        return -1 === $ttl ? 0 : max(1, $ttl);
     }
 
     /**

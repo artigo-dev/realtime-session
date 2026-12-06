@@ -52,6 +52,12 @@ final class CommandsTest extends AppTestCase
         $older = RedisJsonSessionStore::compileLibrary($source."-- an earlier version\n");
         $admin->rawCommand('FUNCTION', 'LOAD', 'REPLACE', $older['code']);
         self::assertTrue(self::hasLibrary($admin, $older['name']));
+        // this version's library beside it, whatever an earlier test left on
+        // the server
+        $current = RedisJsonSessionStore::compileLibrary($source);
+        self::assertSame(RedisJsonSessionStore::libraryName(), $current['name']);
+        $admin->rawCommand('FUNCTION', 'LOAD', 'REPLACE', $current['code']);
+        self::assertTrue(self::hasLibrary($admin, $current['name']));
 
         $tester = $this->command('realtime-session:functions:prune');
 

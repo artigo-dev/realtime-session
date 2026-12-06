@@ -19,9 +19,12 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 /**
  * Drops the session index, and the indexes of the same name made from other
- * fields. The sessions stay.
+ * fields, without their documents: the sessions stay, but under an index made
+ * TEMPORARY, which deletes every key it covers when dropped. FT.INFO does not
+ * show that option: with the rights docs/server.md gives on a server several
+ * applications share, only the deploy user can make an index.
  */
-#[AsCommand(name: 'realtime-session:index:drop', description: 'Drops the session index; the sessions stay')]
+#[AsCommand(name: 'realtime-session:index:drop', description: 'Drops the session index and those of earlier fields; the sessions stay, unless one was made TEMPORARY')]
 final class DropIndexCommand extends Command
 {
     use IndexOption;

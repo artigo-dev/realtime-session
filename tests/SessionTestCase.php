@@ -241,9 +241,10 @@ abstract class SessionTestCase extends TestCase
      */
     protected function waitForKey(string $key, float $seconds = 15.0): bool
     {
-        $deadline = microtime(true) + $seconds;
+        // the monotonic clock: a step of the wall clock cuts no wait short
+        $deadline = hrtime(true) + (int) ($seconds * 1e9);
 
-        while (microtime(true) < $deadline) {
+        while (hrtime(true) < $deadline) {
             if ($this->exists($key)) {
                 return true;
             }

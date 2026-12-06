@@ -15,6 +15,7 @@ use Artigo\Session\Bundle\Command\CreateIndexCommand;
 use Artigo\Session\Bundle\Command\IndexStatusCommand;
 use Artigo\Session\RealtimeSession;
 use Artigo\Session\Search\IndexField;
+use Artigo\Session\Search\IndexNotReadyException;
 use Artigo\Session\Search\SessionIndex;
 use Artigo\Session\Storage\RealtimeSessionStorage;
 use Artigo\Session\Store\RedisJsonSessionStore;
@@ -78,6 +79,14 @@ final class IndexAppTest extends AppTestCase
     ];
 
     private const USES = "use Symfony\\Component\\EventDispatcher\\Attribute\\AsEventListener;\nuse Symfony\\Component\\Security\\Http\\Event\\LoginSuccessEvent;\n\n";
+
+    /**
+     * Other users' sessions, enough that the server takes a second or so to
+     * build the index, and alice's, more than three pages of the README's.
+     */
+    private const OTHER_SESSIONS = 20_000;
+
+    private const ALICES_SESSIONS = 350;
 
     protected function setUp(): void
     {
@@ -217,7 +226,8 @@ final class IndexAppTest extends AppTestCase
 
     /**
      * The README's code for alice's sessions, as written, where she has more
-     * of them than one page of ids holds: every one is ended, bob's stays.
+     * of them than one page of ids holds, and no command made the index: its
+     * first search makes it, every one of her sessions is ended, bob's stays.
      */
     public function testTheReadmesEndingEndsMoreSessionsThanAPage(): void
     {
@@ -233,12 +243,7 @@ final class IndexAppTest extends AppTestCase
         }
 
         $store->set(bin2hex(random_bytes(16)), ['_sf2_attributes', 'user_id'], 'bob');
-        self::assertTrue($index->create());
-
-        while ($index->status()->building) {
-            usleep(5_000);
-        }
-
+        self::assertSame([], IndexTestCase::indexesOf($this->redis, $this->prefix), 'no index yet');
         $userId = 'alice';
         $example = self::example(self::readmeBlocks()['php'][1] ?? '');
         self::assertStringContainsString('limit: 100', $example[4]['statement'] ?? '', 'a page holds fewer than alice has');
@@ -251,6 +256,50 @@ final class IndexAppTest extends AppTestCase
 
         self::assertSame([150, 0], [$answers[1], $answers[5]]);
         self::assertSame(1, $index->count('@user_id:'.SessionIndex::tag('bob')));
+        self::assertTrue($index->status()->isReady());
+    }
+
+    /**
+     * The README's ending while another request's build of the index runs,
+     * over many more sessions than alice's: its first count waits for the
+     * build, and the loop ends every one of her sessions; or that count
+     * throws, and none is ended. It never stops with some of them left.
+     */
+    public function testTheReadmesEndingDuringABuildEndsEverySessionOrNone(): void
+    {
+        static::bootKernel(['environment' => 'index']);
+        $container = static::getContainer();
+        $index = $container->get(SessionIndex::class);
+        $store = $container->get(SessionStoreInterface::class);
+        self::assertInstanceOf(SessionIndex::class, $index);
+        self::assertInstanceOf(RedisJsonSessionStore::class, $store);
+        IndexTestCase::plantSessions($this->redis, $this->prefix, self::OTHER_SESSIONS);
+        $keys = [];
+
+        for ($i = 0; $i < self::ALICES_SESSIONS; ++$i) {
+            $id = bin2hex(random_bytes(16));
+            $store->set($id, ['_sf2_attributes', 'user_id'], 'alice');
+            $keys[] = $this->prefix.':{'.$id.'}';
+        }
+
+        self::assertTrue($index->create(), 'another request makes the index');
+        $userId = 'alice';
+        $example = self::example(self::readmeBlocks()['php'][1] ?? '');
+        $answers = [];
+
+        try {
+            foreach ($example as $line) {
+                // what it assigns stays for the next one
+                $answers[] = eval(self::answering($line['statement']));
+            }
+
+            self::assertSame([self::ALICES_SESSIONS, 0], [$answers[1], $answers[5]]);
+            self::assertSame(0, $this->redis->exists(...$keys), 'every session of alice is ended');
+        } catch (IndexNotReadyException $e) {
+            self::assertTrue($e->building);
+            self::assertCount(1, $answers, 'the first count threw');
+            self::assertSame(self::ALICES_SESSIONS, $this->redis->exists(...$keys), 'none is ended');
+        }
     }
 
     /**

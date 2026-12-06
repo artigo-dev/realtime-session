@@ -118,7 +118,7 @@ final class RealtimeSessionBundle extends AbstractBundle
                     ->defaultNull()
                 ->end()
                 ->arrayNode('index')
-                    ->info('A RediSearch index of the sessions, to find them by the values they hold; made at deploy by realtime-session:index:create')
+                    ->info('A RediSearch index of the sessions, to find them by the values they hold; made by the first search when it is missing, if the Redis user may, and before traffic by realtime-session:index:create')
                     ->canBeEnabled()
                     ->children()
                         ->scalarNode('name')

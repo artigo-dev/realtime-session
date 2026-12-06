@@ -782,6 +782,91 @@ final class LockTest extends StoreTestCase
     }
 
     /**
+     * A lock looked at in its last millisecond answers PTTL with 0, as Redis
+     * rounds what is left down, and expires the next moment without a
+     * message: the waiter listens for that moment, not for its whole wait.
+     */
+    public function testALockLookedAtInItsLastMillisecondEndsTheWaitWithIt(): void
+    {
+        $id = self::id();
+        $lockKey = $this->lockKey($id, ['v']);
+        $this->store()->set($id, ['v'], 'value');
+        $this->plantLock($id, ['v'], 3_000);
+        $looks = 0;
+        $spy = Connection::connect(new SpyRedis());
+        $spy->answer = function (string $command, mixed $reply) use ($lockKey, &$looks): mixed {
+            if ('PTTL' !== $command || 1 !== ++$looks) {
+                return $reply;
+            }
+
+            // the reply of its last millisecond, and its expiry after it
+            self::assertSame(1, $this->redis->del($lockKey));
+
+            return 0;
+        };
+        $opened = 0;
+        $store = new RedisJsonSessionStore($spy, $this->prefix, 60, lockTtlMs: 3_000, lockWaitMs: 5_000, subscriberFactory: static function () use (&$opened): \Redis {
+            ++$opened;
+
+            return Connection::connect();
+        });
+
+        $elapsed = self::timed(static fn () => self::assertSame('value', $store->get($id, ['v'])));
+
+        self::assertLessThan(1.0, $elapsed, 'not held up for the whole wait');
+        self::assertSame(2, $looks, 'looked at again once the moment was over');
+        self::assertSame(1, $opened);
+    }
+
+    /**
+     * A lock without an expiry, which no store leaves but a holder of its
+     * own may, answers PTTL with -1: the waiter listens on one connection
+     * until the release, and without one until its lock wait ends.
+     */
+    #[DataProvider('releases')]
+    public function testALockWithoutAnExpiryIsListenedForOnOneConnection(bool $released): void
+    {
+        $id = self::id();
+        $lockKey = $this->lockKey($id, ['v']);
+        $this->store()->set($id, ['v'], 'before');
+        self::assertTrue($this->redis->set($lockKey, 'foreign'));
+        $opened = 0;
+        $store = new RedisJsonSessionStore($this->redis, $this->prefix, 60, lockTtlMs: 3_000, lockWaitMs: $released ? 5_000 : 600, subscriberFactory: static function () use (&$opened): \Redis {
+            ++$opened;
+
+            return Connection::connect();
+        });
+        // deletes the lock and announces it 300 ms after the waiter listens
+        $releaser = $released ? $this->client('burst', $id, 3_000, $this->channel($id, ['v']), $lockKey, '0', '0', '300') : null;
+
+        try {
+            $elapsed = self::timed(static fn () => self::assertSame('before', $store->get($id, ['v'])));
+
+            if (null === $releaser) {
+                self::assertGreaterThanOrEqual(0.55, $elapsed, 'waited to the end of its lock wait');
+                self::assertLessThan(1.5, $elapsed);
+            } else {
+                self::assertSame(['listening' => true, 'heard' => 0, 'released' => 1], $releaser->result());
+                self::assertGreaterThanOrEqual(0.25, $elapsed);
+                self::assertLessThan(2.0, $elapsed, 'the release ended it');
+            }
+
+            self::assertSame(1, $opened);
+        } finally {
+            $this->redis->del($lockKey);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{bool}>
+     */
+    public static function releases(): iterable
+    {
+        yield 'released' => [true];
+        yield 'never released' => [false];
+    }
+
+    /**
      * A second connection with an answer it has not read yet answers the
      * subscription with that: the waiter closes it and polls.
      */

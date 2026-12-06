@@ -19,10 +19,10 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 /**
  * Says whether the session index exists as configured: exits with 0 when it
- * does, ready or still reading the sessions there are, MISSING when it does
+ * does, ready or still reading the keys of database 0, MISSING when it does
  * not, DIFFERS when the index there is was made from other fields, and
- * STOPPED when the server stopped reading the sessions before it had read
- * them all.
+ * STOPPED when the server stopped reading before it had read them all, when
+ * every search throws until the index is made anew.
  */
 #[AsCommand(name: 'realtime-session:index:status', description: 'Says whether the session index exists as configured')]
 final class IndexStatusCommand extends Command

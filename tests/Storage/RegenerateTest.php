@@ -260,9 +260,9 @@ final class RegenerateTest extends SessionTestCase
 
         // another request takes the value at once
         $other = $this->session($old);
-        $startedAt = microtime(true);
+        $startedAt = hrtime(true);
         $other->update('user', static fn (mixed $user): string => 'second-user');
-        self::assertLessThan(1.0, microtime(true) - $startedAt);
+        self::assertLessThan(1.0, (hrtime(true) - $startedAt) / 1e9);
     }
 
     public function testTheCookieLifetimeOfAnIdChangeIsKept(): void

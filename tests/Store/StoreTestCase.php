@@ -254,9 +254,10 @@ abstract class StoreTestCase extends TestCase
      */
     protected function waitForKey(string $key, float $seconds = 15.0): bool
     {
-        $deadline = microtime(true) + $seconds;
+        // the monotonic clock: a step of the wall clock cuts no wait short
+        $deadline = hrtime(true) + (int) ($seconds * 1e9);
 
-        while (microtime(true) < $deadline) {
+        while (hrtime(true) < $deadline) {
             if ($this->exists($key)) {
                 return true;
             }
@@ -272,9 +273,10 @@ abstract class StoreTestCase extends TestCase
      */
     protected function waitForSubscriber(string $channel, float $seconds = 15.0): bool
     {
-        $deadline = microtime(true) + $seconds;
+        // the monotonic clock: a step of the wall clock cuts no wait short
+        $deadline = hrtime(true) + (int) ($seconds * 1e9);
 
-        while (microtime(true) < $deadline) {
+        while (hrtime(true) < $deadline) {
             // [channel, number of subscribers]
             $reply = $this->redis->rawCommand('PUBSUB', 'NUMSUB', $channel);
             $subscribers = \is_array($reply) ? ($reply[1] ?? 0) : 0;
@@ -294,9 +296,11 @@ abstract class StoreTestCase extends TestCase
      */
     protected static function timed(\Closure $call): float
     {
-        $startedAt = microtime(true);
+        // the clock that only runs forward at its own pace: a step of the
+        // wall clock within the call is no time the call took
+        $startedAt = hrtime(true);
         $call();
 
-        return microtime(true) - $startedAt;
+        return (hrtime(true) - $startedAt) / 1e9;
     }
 }

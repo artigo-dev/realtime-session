@@ -13,6 +13,7 @@ namespace Artigo\Session\Tests\Store;
 
 use Artigo\Session\Flash\RealtimeFlashBag;
 use Artigo\Session\Search\IndexField;
+use Artigo\Session\Search\IndexNotReadyException;
 use Artigo\Session\Search\SessionIndex;
 use Artigo\Session\Storage\RealtimeSessionStorage;
 use Artigo\Session\Store\LockException;
@@ -243,7 +244,8 @@ final class TraceArgumentsTest extends StoreTestCase
 
     /**
      * A search the server refuses throws without the query, which may hold
-     * a value of a session.
+     * a value of a session: here an index that is missing however often the
+     * search made it.
      *
      * @param \Closure(SessionIndex, string): mixed $search
      */
@@ -252,16 +254,102 @@ final class TraceArgumentsTest extends StoreTestCase
     {
         IndexTestCase::requireSearch($this->redis);
         $value = self::id();
-        // no index was made: the server refuses the search
-        $index = new SessionIndex($this->store(), ['user_id' => IndexField::tag('user_id')]);
+        $spy = Connection::connect(new SpyRedis());
+        $index = new SessionIndex($this->store(redis: $spy), ['user_id' => IndexField::tag('user_id')]);
+        // every search reads an index that is never there
+        $spy->rewrite = static fn (string $command, array $arguments): array => 'FT.SEARCH' === $command ? [$index->name().':never', ...\array_slice(array_values($arguments), 1)] : array_values($arguments);
 
         try {
             $search($index, '@user_id:'.SessionIndex::tag($value));
             self::fail('the search went through');
         } catch (StoreException $e) {
-            self::assertStringContainsString(SessionIndex::CREATE_COMMAND, $e->getMessage());
-            self::assertInstanceOf(\RedisException::class, $e->getPrevious(), 'the client threw');
+            self::assertStringContainsString('went missing again', $e->getMessage());
+            self::assertInstanceOf(StoreException::class, $e->getPrevious(), 'the search\'s failure');
+            self::assertInstanceOf(\RedisException::class, $e->getPrevious()->getPrevious(), 'the client threw');
             self::assertCarriesNone([$value], $e);
+        } finally {
+            $spy->close();
+            IndexTestCase::dropIndexesOf($this->redis, $this->prefix);
+        }
+    }
+
+    /**
+     * Each way a search fails to make the missing index, or to find it
+     * built, made by itself or there before: what it does to the spy and
+     * the index, given the key of the session the faked replies name, the
+     * words it throws, and whether it is an IndexNotReadyException.
+     *
+     * @return iterable<string, array{\Closure(SpyRedis, SessionIndex, string): void, string, bool}>
+     */
+    public static function failedMakings(): iterable
+    {
+        // FT.INFO's reply with this value, naming the session the server last
+        // failed to read, as it does
+        $faked = static fn (string $key, string $name, mixed $value): \Closure => static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply)
+            ? IndexTestCase::fakeInfo($reply, ['last indexing error key' => $key, $name => $value])
+            : $reply;
+
+        yield 'a user that may not make it' => [static function (SpyRedis $spy): void {
+            $spy->before = static function (string $command): void {
+                if ('FT.CREATE' === $command) {
+                    throw new \RedisException("NOPERM User default has no permissions to run the 'FT.CREATE' command");
+                }
+            };
+        }, 'this Redis user may not make it', false];
+        yield 'a making the server refuses' => [static function (SpyRedis $spy): void {
+            $spy->rewrite = static fn (string $command, array $arguments): array => 'FT.CREATE' === $command ? [] : array_values($arguments);
+        }, 'Redis did not make it', false];
+        yield 'a build not done in time' => [static function (SpyRedis $spy, SessionIndex $index, string $key) use ($faked): void {
+            $spy->answer = $faked($key, 'indexing', 1);
+        }, 'is still being built', true];
+        yield 'a build the server stopped' => [static function (SpyRedis $spy, SessionIndex $index, string $key) use ($faked): void {
+            $spy->answer = $faked($key, 'background indexing status', 'OOM failure');
+        }, 'The server stopped building', true];
+        yield 'an index another request is still building' => [static function (SpyRedis $spy, SessionIndex $index, string $key) use ($faked): void {
+            $index->create();
+            $spy->answer = $faked($key, 'indexing', 1);
+        }, 'is still being built', true];
+        yield 'an index whose build the server stopped' => [static function (SpyRedis $spy, SessionIndex $index, string $key) use ($faked): void {
+            $index->create();
+            $spy->answer = $faked($key, 'background indexing status', 'OOM failure');
+        }, 'The server stopped building', true];
+        yield 'an index made otherwise' => [static function (SpyRedis $spy, SessionIndex $index, string $key) use ($faked): void {
+            $index->create();
+            $spy->answer = $faked($key, 'key_type', 'HASH');
+        }, 'was made otherwise', false];
+        yield 'a reply that cannot be read' => [static function (SpyRedis $spy, SessionIndex $index, string $key) use ($faked): void {
+            $index->create();
+            $spy->answer = $faked($key, 'indexing', 'yes');
+        }, 'cannot be read', false];
+    }
+
+    /**
+     * A search that cannot make the missing index, or find it built, throws
+     * without the query, and without the session FT.INFO's reply names.
+     *
+     * @param \Closure(SpyRedis, SessionIndex, string): void $fail
+     */
+    #[DataProvider('failedMakings')]
+    public function testAFailedMakingThrowsWithoutTheQuery(\Closure $fail, string $words, bool $notReady): void
+    {
+        IndexTestCase::requireSearch($this->redis);
+        $value = self::id();
+        $this->store()->set($value, ['_sf2_attributes', 'user_id'], $value);
+        $spy = Connection::connect(new SpyRedis());
+        $index = new SessionIndex($this->store(redis: $spy), ['user_id' => IndexField::tag('user_id')]);
+        $fail($spy, $index, $this->prefix.':{'.$value.'}');
+
+        try {
+            $index->count('@user_id:'.SessionIndex::tag($value));
+            self::fail('the search went through');
+        } catch (StoreException $e) {
+            self::assertStringContainsString($words, $e->getMessage());
+            self::assertSame($notReady, $e instanceof IndexNotReadyException);
+            self::assertStringNotContainsString($value, print_r(get_object_vars($e), true), 'nor do its facts');
+            self::assertCarriesNone([$value], $e);
+        } finally {
+            $spy->close();
+            IndexTestCase::dropIndexesOf($this->redis, $this->prefix);
         }
     }
 
@@ -338,6 +426,144 @@ final class TraceArgumentsTest extends StoreTestCase
             $spy->answer = null;
             IndexTestCase::dropIndexesOf($this->redis, $this->prefix);
         }
+    }
+
+    /**
+     * A build the server stops for memory names, in FT.INFO's reply, the
+     * session it stopped at. No search's exception carries that session's
+     * id, in its message or in a frame, and status() shows none of it.
+     */
+    public function testABuildTheServerStoppedCarriesNoSessionItNames(): void
+    {
+        $admin = Connection::openAdmin();
+        IndexTestCase::requireSearch($admin);
+        $ids = IndexTestCase::plantSessions($admin, $this->prefix, 30_000);
+        $index = new SessionIndex(new RedisJsonSessionStore($admin, $this->prefix, 60), ['user_id' => IndexField::tag('user_id')]);
+        $settings = $admin->config('GET', 'maxmemory*');
+        self::assertIsArray($settings);
+        $memory = $admin->info('memory');
+        self::assertIsArray($memory);
+        $used = $memory['used_memory'] ?? null;
+        self::assertIsNumeric($used);
+
+        try {
+            $admin->config('SET', 'maxmemory-policy', 'noeviction');
+            // room for part of the index only
+            $admin->config('SET', 'maxmemory', (string) ((int) $used + 1_500_000));
+            self::assertTrue($index->create());
+
+            while (($status = $index->status())->building) {
+                usleep(10_000);
+            }
+
+            self::assertSame('OOM failure', $status->buildFailure, 'the server stopped the build');
+            $admin->setOption(\Redis::OPT_REPLY_LITERAL, true);
+            $info = $admin->rawCommand('FT.INFO', $index->name());
+            $admin->setOption(\Redis::OPT_REPLY_LITERAL, false);
+            $named = preg_match('/"last indexing error key","[^"]*\{([0-9a-f]{32})\}"/', (string) json_encode($info), $found);
+            self::assertSame(1, $named, 'the reply names a session');
+            self::assertContains($found[1], $ids, 'one of the store\'s');
+            self::assertStringNotContainsString($found[1], print_r($status, true), 'status() shows none');
+
+            foreach (self::searches() as $what => [$search]) {
+                try {
+                    $search($index, '*');
+                    self::fail($what.' answered');
+                } catch (IndexNotReadyException $e) {
+                    self::assertFalse($e->building, $what);
+                    self::assertCarriesNone([$found[1]], $e);
+                }
+            }
+        } finally {
+            foreach (['maxmemory', 'maxmemory-policy'] as $name) {
+                $value = $settings[$name] ?? null;
+                self::assertIsString($value);
+                $admin->config('SET', $name, $value);
+            }
+
+            IndexTestCase::dropIndexesOf($admin, $this->prefix);
+            Connection::sweep($admin, $this->prefix.':*');
+        }
+    }
+
+    /**
+     * FT.INFO's reply naming a session, as faked here for a build the server
+     * stopped: status() shows none of it, and create(), which drops that
+     * index and fails to make it anew, throws without it.
+     */
+    public function testStatusAndCreateCarryNoSessionTheReplyNames(): void
+    {
+        IndexTestCase::requireSearch($this->redis);
+        $id = self::id();
+        $this->store()->set($id, ['_sf2_attributes', 'user_id'], 'alice');
+        $spy = Connection::connect(new SpyRedis());
+        $index = new SessionIndex($this->store(redis: $spy), ['user_id' => IndexField::tag('user_id')]);
+        $key = $this->prefix.':{'.$id.'}';
+
+        try {
+            $index->create();
+            $spy->answer = static fn (string $command, mixed $reply): mixed => 'FT.INFO' === $command && \is_array($reply)
+                ? IndexTestCase::fakeInfo($reply, ['last indexing error key' => $key, 'background indexing status' => 'OOM failure'])
+                : $reply;
+
+            self::assertStringNotContainsString($id, print_r($index->status(), true));
+
+            $spy->before = static function (string $command): void {
+                if ('FT.CREATE' === $command) {
+                    throw new \RedisException("OOM command not allowed when used memory > 'maxmemory'.");
+                }
+            };
+
+            try {
+                $index->create();
+                self::fail('the index was made');
+            } catch (StoreException $e) {
+                self::assertContains('FT.DROPINDEX', array_column($spy->commands, 0), 'the stopped index was dropped');
+                self::assertCarriesNone([$id], $e);
+            }
+        } finally {
+            $spy->close();
+            IndexTestCase::dropIndexesOf($this->redis, $this->prefix);
+        }
+    }
+
+    /**
+     * Each method that is handed FT.INFO's reply, or a part of it, and the
+     * parameter that holds it.
+     *
+     * @return iterable<string, array{string, string}>
+     */
+    public static function replyReaders(): iterable
+    {
+        yield 'progress' => ['progress', 'info'];
+        yield 'differences' => ['differences', 'info'];
+        yield 'fieldDifferences' => ['fieldDifferences', 'attribute'];
+        yield 'buildFailure' => ['buildFailure', 'info'];
+        yield 'field' => ['field', 'flat'];
+        yield 'pairs' => ['pairs', 'flat'];
+        yield 'fieldOptions' => ['fieldOptions', 'tokens'];
+        yield 'option' => ['option', 'name'];
+        yield 'number' => ['number', 'value'];
+        yield 'unreadable' => ['unreadable', 'reply'];
+    }
+
+    /**
+     * Every method handed FT.INFO's reply, or a part of it, hides that
+     * argument from traces, whether or not it throws today: the reply names
+     * sessions.
+     */
+    #[DataProvider('replyReaders')]
+    public function testEveryReaderOfTheInfoReplyHidesIt(string $method, string $parameter): void
+    {
+        $hidden = [];
+
+        foreach ((new \ReflectionMethod(SessionIndex::class, $method))->getParameters() as $each) {
+            if ([] !== $each->getAttributes(\SensitiveParameter::class)) {
+                $hidden[] = $each->getName();
+            }
+        }
+
+        self::assertSame([$parameter], $hidden);
     }
 
     /**

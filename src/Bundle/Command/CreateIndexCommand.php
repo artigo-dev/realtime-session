@@ -20,11 +20,12 @@ use Symfony\Component\Console\Output\OutputInterface;
 
 /**
  * Makes the session index at deploy, where it is missing, made from other
- * fields or stopped before it was built; waits until it has read the
- * sessions there are, then drops the indexes of the same name made from
- * other fields. When the server stops reading them, out of memory say, or
+ * fields or stopped before it was built; waits until the server has read
+ * every key of database 0, then drops the indexes of the same name made
+ * from other fields. When the server stops reading, out of memory say, or
  * the index there is then not the configured one, it fails and drops none:
- * the indexes there were go on serving.
+ * the indexes there were go on serving, and a search of the new fields
+ * throws until this command has run again.
  */
 #[AsCommand(name: SessionIndex::CREATE_COMMAND, description: 'Makes the session index where it is missing or made from other fields')]
 final class CreateIndexCommand extends Command
@@ -71,7 +72,7 @@ final class CreateIndexCommand extends Command
         $output->writeln(\sprintf($index->create() ? 'Created: %s' : 'Exists: %s', $index->name()));
         $shown = null;
 
-        // the server reads the sessions there are in the background
+        // the server reads every key of database 0 in the background
         while (($status = $index->status())->building) {
             $percent = (int) floor($status->indexed * 100);
 
@@ -89,8 +90,8 @@ final class CreateIndexCommand extends Command
             return Command::FAILURE;
         }
 
-        // the index finds part of the sessions and takes no new ones; the
-        // ones there were keep serving
+        // the index holds part of the sessions and takes no new ones, so
+        // its searches throw; the ones there were keep serving
         if (null !== $status->buildFailure) {
             $output->writeln(\sprintf('<error>The server stopped building the index after %d sessions (%s): %s</error>', $status->sessions, $status->buildFailure, $status->name));
             $output->writeln('<error>No other index was dropped. Give the server more memory if it ran out, then run this command again: it makes the index again.</error>');

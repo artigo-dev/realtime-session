@@ -70,10 +70,11 @@ $request = static function (callable $controller) use ($store, $id): mixed {
     }
 };
 
-$deadline = microtime(true) + 15;
+// the monotonic clock: a step of the wall clock cuts no wait short
+$deadline = hrtime(true) + 15 * 1_000_000_000;
 
 while (1 !== $redis->exists($prefix.':go:{'.$id.'}')) {
-    if (microtime(true) > $deadline) {
+    if (hrtime(true) > $deadline) {
         echo json_encode(['error' => 'no go']), "\n";
         exit(1);
     }

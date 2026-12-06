@@ -12,6 +12,7 @@ declare(strict_types=1);
 namespace Artigo\Session\Tests\Search;
 
 use Artigo\Session\Search\IndexField;
+use Artigo\Session\Search\IndexNotReadyException;
 use Artigo\Session\Search\IndexStatus;
 use Artigo\Session\Search\SessionIndex;
 use Artigo\Session\Store\RedisJsonSessionStore;
@@ -102,6 +103,112 @@ abstract class IndexTestCase extends SessionTestCase
         Assert::assertIsArray($names);
 
         return array_values(array_filter($names, static fn (mixed $name): bool => \is_string($name) && str_starts_with($name, $prefix.':')));
+    }
+
+    /**
+     * How long a search that made the index waits for its build, in
+     * milliseconds, as SessionIndex keeps it.
+     */
+    public static function buildWaitMs(): int
+    {
+        $wait = (new \ReflectionClassConstant(SessionIndex::class, 'BUILD_WAIT_MS'))->getValue();
+        Assert::assertIsInt($wait);
+
+        return $wait;
+    }
+
+    /**
+     * FT.INFO's reply with the values of these names, wherever it holds them,
+     * in place of the server's.
+     *
+     * @param array<mixed>         $reply
+     * @param array<string, mixed> $values
+     *
+     * @return array<mixed>
+     */
+    public static function fakeInfo(array $reply, array $values): array
+    {
+        $found = [];
+        $set = static function (array $flat) use (&$set, &$found, $values): array {
+            foreach ($flat as $i => $value) {
+                if (\is_array($value)) {
+                    $flat[$i] = $set($value);
+                } elseif (\is_string($value) && \is_int($i) && \array_key_exists($value, $values)) {
+                    $flat[$i + 1] = $values[$value];
+                    $found[$value] = true;
+                }
+            }
+
+            return $flat;
+        };
+        $reply = $set($reply);
+        Assert::assertEqualsCanonicalizing(array_keys($values), array_keys($found), 'the reply holds every value');
+
+        return $reply;
+    }
+
+    /**
+     * Sessions written past the store in one go, in the layout it documents,
+     * each with its number from 0 as the attribute "visits". Answers their
+     * ids in that order.
+     *
+     * @return list<string>
+     */
+    public static function plantSessions(\Redis $redis, string $prefix, int $count): array
+    {
+        $ids = [];
+        $pipeline = $redis->pipeline();
+
+        for ($i = 0; $i < $count; ++$i) {
+            $ids[] = $id = bin2hex(random_bytes(16));
+            $key = $prefix.':{'.$id.'}';
+            $pipeline->rawCommand('JSON.SET', $key, '$', json_encode(['_meta' => ['c' => 1, 'u' => 2], '_sf2_attributes' => ['user_id' => 'user'.$i, 'visits' => $i]], \JSON_THROW_ON_ERROR));
+            $pipeline->expire($key, 60);
+        }
+
+        $replies = $pipeline->exec();
+        Assert::assertIsArray($replies);
+        Assert::assertNotContains(false, $replies, 'every session is written');
+
+        return $ids;
+    }
+
+    /**
+     * The IndexNotReadyException the call throws.
+     *
+     * @param \Closure(): mixed $call
+     */
+    public static function notReady(\Closure $call): IndexNotReadyException
+    {
+        try {
+            $call();
+        } catch (IndexNotReadyException $e) {
+            return $e;
+        }
+
+        Assert::fail('the search answered');
+    }
+
+    /**
+     * The search module's commands a spy saw, each run of the same one once.
+     *
+     * @param list<list<mixed>> $commands
+     *
+     * @return list<string>
+     */
+    public static function searchCommands(array $commands): array
+    {
+        $names = [];
+
+        foreach ($commands as $command) {
+            $name = $command[0] ?? null;
+
+            if (\is_string($name) && str_starts_with($name, 'FT.') && end($names) !== $name) {
+                $names[] = $name;
+            }
+        }
+
+        return $names;
     }
 
     /**
